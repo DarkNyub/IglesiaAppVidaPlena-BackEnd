@@ -85,10 +85,13 @@ public class OrganizationStructureRepository
     // (Ajusta 'MemberRoles' a la tabla que uses para relacionar Miembro-Estructura)
     public async Task<bool> HasActiveMembersAsync(int id)
     {
-        // Ejemplo genérico. Si tu tabla se llama de otra forma, ajusta la consulta.
         return await _context.OrganizationMembers
             .Include(mr => mr.Member)
-            .AnyAsync(mr => mr.OrganizationStructureId == id && !mr.Member.IsDeleted);
+            .AnyAsync(mr => mr.OrganizationStructureId == id
+                && !mr.IsDeleted
+                && mr.IsActive
+                && mr.Member != null
+                && !mr.Member.IsDeleted);
     }
     // Nuevo método para cargar el árbol completo de una estructura (útil para clonar)
     public async Task<OrganizationStructure?> GetTreeByIdAsync(int id)

@@ -15,8 +15,3 @@ public class SystemSetting
 
     public string? Description { get; set; }
 }
-public class UploadImageRequest
-{
-    public string Base64Image { get; set; } = string.Empty;
-    public string Type { get; set; } = "system"; 
-}

@@ -4,31 +4,47 @@ using Microsoft.AspNetCore.Mvc;
 
 namespace IglesiaBackend.Features.Users;
 
+/// <summary>
+/// Controlador administrativo para la gestión de cuentas de acceso del sistema.
+/// Aplica control de acceso por roles en servidor y reserva borrado y restauración al SuperAdmin.
+/// </summary>
 [ApiController]
 [Route("api/users")]
-[Authorize]
+[Authorize(Roles = "SuperAdmin,Admin")]
 public class UserController : ControllerBase
 {
     private readonly UserService _service;
 
+    /// <summary>
+    /// Inicializa el controlador inyectando el servicio concreto de usuarios.
+    /// </summary>
     public UserController(UserService service)
     {
         _service = service;
     }
 
+    /// <summary>
+    /// Lista todas las cuentas de usuario registradas con su miembro vinculado y roles técnicos.
+    /// </summary>
     [HttpGet]
     public async Task<IActionResult> GetAll()
     {
         return Ok(await _service.GetAllAsync());
     }
 
-    [HttpGet("{id}")]
+    /// <summary>
+    /// Obtiene el detalle de un usuario por su identificador.
+    /// </summary>
+    [HttpGet("{id:int}")]
     public async Task<IActionResult> GetById(int id)
     {
         var result = await _service.GetByIdAsync(id);
         return result == null ? NotFound() : Ok(result);
     }
 
+    /// <summary>
+    /// Crea una cuenta de acceso vinculada a un miembro activo validando permisos jerárquicos y unicidad.
+    /// </summary>
     [HttpPost]
     public async Task<IActionResult> Create([FromBody] UserCreateUpdateDto dto)
     {
@@ -37,38 +53,91 @@ public class UserController : ControllerBase
             var created = await _service.CreateAsync(dto);
             return CreatedAtAction(nameof(GetById), new { id = created.Id }, created);
         }
+        catch (UnauthorizedAccessException ex)
+        {
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = ex.Message });
+        }
         catch (InvalidOperationException ex)
         {
             return BadRequest(new { message = ex.Message });
         }
     }
 
-    [HttpPut("{id}")]
+    /// <summary>
+    /// Actualiza datos, contraseña opcional y roles de un usuario impidiendo a Admin modificar al SuperAdmin.
+    /// </summary>
+    [HttpPut("{id:int}")]
     public async Task<IActionResult> Update(int id, [FromBody] UserCreateUpdateDto dto)
     {
-        var updated = await _service.UpdateAsync(id, dto);
-        return updated ? NoContent() : NotFound();
+        try
+        {
+            var updated = await _service.UpdateAsync(id, dto);
+            return updated ? NoContent() : NotFound();
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = ex.Message });
+        }
+        catch (InvalidOperationException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
     }
 
-    [HttpDelete("{id}")]
+    /// <summary>
+    /// Elimina lógicamente una cuenta de usuario; operación reservada exclusivamente al SuperAdmin.
+    /// </summary>
+    [HttpDelete("{id:int}")]
+    [Authorize(Roles = "SuperAdmin")]
     public async Task<IActionResult> Delete(int id)
     {
-        var deleted = await _service.DeleteAsync(id);
-        return deleted ? NoContent() : NotFound();
+        try
+        {
+            var deleted = await _service.DeleteAsync(id);
+            return deleted ? NoContent() : NotFound();
+        }
+        catch (InvalidOperationException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
     }
 
-    [HttpPost("{id}/toggle-active")]
+    /// <summary>
+    /// Suspende o reactiva el inicio de sesión de un usuario validando vigencia del miembro y protección del SuperAdmin.
+    /// </summary>
+    [HttpPost("{id:int}/toggle-active")]
     public async Task<IActionResult> ToggleActive(int id)
     {
-        var success = await _service.ToggleActiveAsync(id);
-        if (!success) return NotFound();
-        return NoContent();
+        try
+        {
+            var success = await _service.ToggleActiveAsync(id);
+            return success ? NoContent() : NotFound();
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = ex.Message });
+        }
+        catch (InvalidOperationException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
     }
-    [HttpPost("{id}/restore")]
+
+    /// <summary>
+    /// Restaura una cuenta eliminada lógicamente; operación reservada al SuperAdmin con validación de miembro activo.
+    /// </summary>
+    [HttpPost("{id:int}/restore")]
+    [Authorize(Roles = "SuperAdmin")]
     public async Task<IActionResult> Restore(int id)
     {
-        var success = await _service.RestoreAsync(id);
-        if (!success) return NotFound();
-        return NoContent();
+        try
+        {
+            var success = await _service.RestoreAsync(id);
+            return success ? NoContent() : NotFound();
+        }
+        catch (InvalidOperationException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
     }
 }

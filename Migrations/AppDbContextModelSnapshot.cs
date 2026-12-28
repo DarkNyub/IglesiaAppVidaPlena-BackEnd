@@ -835,6 +835,28 @@ namespace IglesiaBackend.Migrations
                     b.ToTable("reports", (string)null);
                 });
 
+            modelBuilder.Entity("IglesiaBackend.Features.Settings.SystemSetting", b =>
+                {
+                    b.Property<string>("Key")
+                        .HasMaxLength(50)
+                        .HasColumnType("character varying(50)")
+                        .HasColumnName("key");
+
+                    b.Property<string>("Description")
+                        .HasColumnType("text")
+                        .HasColumnName("description");
+
+                    b.Property<string>("Value")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("value");
+
+                    b.HasKey("Key")
+                        .HasName("pk_system_settings");
+
+                    b.ToTable("SystemSettings");
+                });
+
             modelBuilder.Entity("IglesiaBackend.Features.SystemRoles.SystemRole", b =>
                 {
                     b.Property<int>("Id")

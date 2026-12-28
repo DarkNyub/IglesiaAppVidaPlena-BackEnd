@@ -1,79 +1,78 @@
 ﻿using IglesiaBackend.Data;
-using IglesiaBackend.Shared.Extensions;
 using IglesiaBackend.Shared.Middleware;
+using IglesiaBackend.Shared.Services;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
-using Microsoft.OpenApi.Models; // Agregado para OpenApi models explícitos
+using Microsoft.OpenApi.Models;
 using System.Text;
-using IglesiaBackend.Features.Shared.Services;
 
-//Si te mando una fecha sin zona horaria, no te quejes y guárdala como si fuera UTC
+// Permite persistir fechas sin zona horaria explícita en PostgreSQL manteniendo compatibilidad con datos existentes.
 AppContext.SetSwitch("Npgsql.EnableLegacyTimestampBehavior", true);
 
 var builder = WebApplication.CreateBuilder(args);
 
 // =======================================
-// DbContext
+// Base de datos (PostgreSQL + EF Core)
 // =======================================
 builder.Services.AddDbContext<AppDbContext>(options =>
     options.UseNpgsql(builder.Configuration.GetConnectionString("DefaultConnection"))
-        .UseSnakeCaseNamingConvention()
+           .UseSnakeCaseNamingConvention()
 );
 
 // =======================================
-// Feature services (repos + services)
-// =======================================
-// Aquí se cargan todos tus nuevos repositorios y servicios (Organization, etc.)
-builder.Services.AddFeatureServices();
-builder.Services.AddHttpClient<GitHubStorageService>();
-// =======================================
-// Scrutor (opcional, no estorba)
+// Registro automático de Vertical Slices (Scrutor)
 // =======================================
 builder.Services.Scan(scan => scan
     .FromAssemblyOf<Program>()
-        .AddClasses(classes => classes.InNamespaces("IglesiaBackend.Features"))
-        .AsSelf()
-        .WithScopedLifetime()
+    .AddClasses(classes => classes
+        .InNamespaces("IglesiaBackend.Features")
+        .Where(t => t.Name.EndsWith("Service") || t.Name.EndsWith("Repository")))
+    .AsSelf()
+    .WithScopedLifetime()
 );
 
+// Almacenamiento privado en Cloudflare R2 (clase concreta sin interfaz)
+builder.Services.AddSingleton<CloudflareR2StorageService>();
+builder.Services.AddHttpContextAccessor();
+
 // =======================================
-// JWT Authentication (12h, minimalista)
+// Autenticación JWT estricta
 // =======================================
 var jwtKey = builder.Configuration["Jwt:Key"]
-    ?? throw new InvalidOperationException("JWT Key not configured");
+    ?? throw new InvalidOperationException("Jwt:Key no está configurado.");
+var jwtIssuer = builder.Configuration["Jwt:Issuer"]
+    ?? throw new InvalidOperationException("Jwt:Issuer no está configurado.");
+var jwtAudience = builder.Configuration["Jwt:Audience"]
+    ?? throw new InvalidOperationException("Jwt:Audience no está configurado.");
 
 builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
     .AddJwtBearer(options =>
     {
         options.TokenValidationParameters = new TokenValidationParameters
         {
-            ValidateIssuer = false,
-            ValidateAudience = false,
+            ValidateIssuer = true,
+            ValidIssuer = jwtIssuer,
+            ValidateAudience = true,
+            ValidAudience = jwtAudience,
+            ValidateLifetime = true,
             ValidateIssuerSigningKey = true,
-
-            IssuerSigningKey = new SymmetricSecurityKey(
-                Encoding.UTF8.GetBytes(jwtKey)
-            ),
-
+            IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtKey)),
             ClockSkew = TimeSpan.Zero
         };
     });
 
-// =======================================
-// Authorization
-// =======================================
 builder.Services.AddAuthorization();
 
 // =======================================
-// Controllers + Swagger
+// Controladores y Swagger (solo Development)
 // =======================================
 builder.Services.AddControllers()
     .AddJsonOptions(options =>
     {
-        // Esto permite que "organizationTypeId" se mapee a "OrganizationTypeId" sin dolor
         options.JsonSerializerOptions.PropertyNameCaseInsensitive = true;
     });
+
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen(options =>
 {
@@ -102,51 +101,63 @@ builder.Services.AddSwaggerGen(options =>
     });
 });
 
-builder.Services.AddHttpContextAccessor();
+// =======================================
+// CORS parametrizable (apps nativas móviles no envían Origin)
+// =======================================
+var allowedOrigins = builder.Configuration
+    .GetSection("Cors:AllowedOrigins")
+    .Get<string[]>() ?? Array.Empty<string>();
 
-// HABILITAR CORS (Vital para que Flutter conecte)
 builder.Services.AddCors(options =>
 {
-    options.AddPolicy("AllowAll", policy =>
+    options.AddPolicy("AppCors", policy =>
     {
-        policy.AllowAnyOrigin()
-              .AllowAnyMethod()
-              .AllowAnyHeader();
+        if (allowedOrigins.Length > 0)
+        {
+            policy.WithOrigins(allowedOrigins)
+                  .AllowAnyMethod()
+                  .AllowAnyHeader();
+        }
+        else if (builder.Environment.IsDevelopment())
+        {
+            policy.AllowAnyOrigin()
+                  .AllowAnyMethod()
+                  .AllowAnyHeader();
+        }
     });
 });
 
 var app = builder.Build();
 
 // =======================================
-// Pipeline
+// Seeder idempotente de parámetros y roles base
 // =======================================
-//if (app.Environment.IsDevelopment())
-//{
+if (builder.Configuration.GetValue<bool>("Seed:RunOnStartup"))
+{
+    using var scope = app.Services.CreateScope();
+    var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+    var logger = scope.ServiceProvider.GetRequiredService<ILogger<Program>>();
+    await DatabaseSeeder.SeedAsync(db, builder.Configuration, logger);
+}
+
+// =======================================
+// Pipeline HTTP
+// =======================================
+if (app.Environment.IsDevelopment())
+{
     app.UseSwagger();
     app.UseSwaggerUI();
-//}
-
-//// =======================================
-//// Seed inicial (admin)
-//// =======================================
-//using (var scope = app.Services.CreateScope())
-//{
-//    var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-//    // NOTA: Recuerda actualizar el DatabaseSeeder con las nuevas entidades (OrganizationStructure)
-//    // antes de descomentar esto, o te dará error.
-//    // await DatabaseSeeder.SeedAsync(db);
-//}
+}
 
 app.UseHttpsRedirection();
+app.UseCors("AppCors");
 
-// ACTIVAR CORS AQUÍ
-app.UseCors("AllowAll");
-
-// ORDEN CRÍTICO
 app.UseAuthentication();
-app.UseMiddleware<UserContextMiddleware>(); // ¡Perfecto! Justo después de Auth para capturar el ID
+app.UseMiddleware<UserContextMiddleware>();
 app.UseAuthorization();
 
-app.MapControllers();
+app.MapGet("/health", () => Results.Ok(new { status = "healthy", utc = DateTime.UtcNow }))
+   .AllowAnonymous();
 
+app.MapControllers();
 app.Run();

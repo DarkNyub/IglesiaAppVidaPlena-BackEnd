@@ -2,14 +2,15 @@
 using IglesiaBackend.Features.EventRecordTypes;
 using IglesiaBackend.Features.Events;
 using IglesiaBackend.Features.Members;
-using IglesiaBackend.Features.OrganizationMembers;     // <--- Nuevo
-using IglesiaBackend.Features.OrganizationStructures;  // <--- Nuevo
-using IglesiaBackend.Features.OrganizationTypes;       // <--- Nuevo
+using IglesiaBackend.Features.ModuleHelps;
+using IglesiaBackend.Features.OrganizationMembers;
+using IglesiaBackend.Features.OrganizationStructures;
+using IglesiaBackend.Features.OrganizationTypes;
 using IglesiaBackend.Features.RecordTypeFields;
 using IglesiaBackend.Features.RecordTypes;
 using IglesiaBackend.Features.RegistryEvents;
 using IglesiaBackend.Features.Reports;
-using IglesiaBackend.Features.Settings; // <--- Nuevo
+using IglesiaBackend.Features.Settings;
 using IglesiaBackend.Features.SystemRoles;
 using IglesiaBackend.Features.Users;
 using IglesiaBackend.Features.UserSystemRoles;
@@ -21,14 +22,20 @@ using System.Text.Json;
 
 namespace IglesiaBackend.Data;
 
+/// <summary>
+/// Contexto principal de Entity Framework Core para PostgreSQL.
+/// Administra el esquema relacional, filtros globales de borrado lógico y auditoría automática en cada escritura.
+/// </summary>
 public class AppDbContext : DbContext
 {
     private readonly IHttpContextAccessor _httpContextAccessor;
 
+    /// <summary>
+    /// Inicializa el contexto con las opciones de Npgsql y el accesor HTTP para auditoría por usuario.
+    /// </summary>
     public AppDbContext(
         DbContextOptions<AppDbContext> options,
-        IHttpContextAccessor httpContextAccessor
-    ) : base(options)
+        IHttpContextAccessor httpContextAccessor) : base(options)
     {
         _httpContextAccessor = httpContextAccessor;
     }
@@ -41,11 +48,11 @@ public class AppDbContext : DbContext
     public DbSet<SystemRole> SystemRoles { get; set; }
     public DbSet<UserSystemRole> UserSystemRoles { get; set; }
 
-    // --- ESTRUCTURA ORGANIZACIONAL (NUEVO NÚCLEO) ---
+    // --- ESTRUCTURA ORGANIZACIONAL ---
     public DbSet<OrganizationType> OrganizationTypes { get; set; }
     public DbSet<OrganizationStructure> OrganizationStructures { get; set; }
     public DbSet<ChurchFunctionRole> ChurchFunctionRoles { get; set; }
-    public DbSet<OrganizationMember> OrganizationMembers { get; set; } // Tabla intermedia clave
+    public DbSet<OrganizationMember> OrganizationMembers { get; set; }
 
     // --- EVENTOS Y FORMULARIOS ---
     public DbSet<Event> Events { get; set; }
@@ -53,20 +60,21 @@ public class AppDbContext : DbContext
     public DbSet<RecordTypeField> RecordTypeFields { get; set; }
     public DbSet<EventRecordType> EventRecordTypes { get; set; }
 
-    // --- DATA ---
+    // --- OPERACIÓN, REPORTES Y CONFIGURACIÓN ---
     public DbSet<RegistryEvent> RegistryEvents { get; set; }
     public DbSet<Report> Reports { get; set; }
-
     public DbSet<SystemSetting> SystemSettings { get; set; }
+    public DbSet<ModuleHelp> ModuleHelps { get; set; }
 
-
+    /// <summary>
+    /// Configura restricciones, índices de rendimiento, borrado lógico global y tipos jsonb de PostgreSQL.
+    /// Protege la integridad referencial histórica evitando borrados físicos en cascada.
+    /// </summary>
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         base.OnModelCreating(modelBuilder);
 
-        // =========================================================
-        // 1. CONFIGURACIÓN SOFT DELETE (Global)
-        // =========================================================
+        // 1. Filtro global de borrado lógico (!IsDeleted) para toda entidad auditable
         foreach (var entityType in modelBuilder.Model.GetEntityTypes())
         {
             if (typeof(AuditableEntity).IsAssignableFrom(entityType.ClrType))
@@ -76,67 +84,98 @@ public class AppDbContext : DbContext
             }
         }
 
-        // 🔥🔥 AGREGAR ESTO: CONFIGURACIÓN DE RELACIÓN USUARIO - MIEMBRO 🔥🔥
-        modelBuilder.Entity<User>()
-            .HasOne(u => u.Member)          // Un Usuario tiene un Miembro
-            .WithOne(m => m.User)           // Un Miembro tiene un Usuario (Relación Inversa)
-            .HasForeignKey<User>(u => u.MemberId) // La llave foránea está en la tabla USERS
-            .OnDelete(DeleteBehavior.Restrict); // Evita borrados accidentales en cascada física
+        // 2. Miembros: cédula única opcional e índice para búsqueda/paginación rápida
+        modelBuilder.Entity<Member>(entity =>
+        {
+            entity.Property(m => m.ExtraData).HasColumnType("jsonb");
 
-        // =========================================================
-        // 2. CONFIGURACIÓN ESTRUCTURA ORGANIZACIONAL (Auto-Referencia)
-        // =========================================================
+            entity.HasIndex(m => m.Document)
+                  .IsUnique()
+                  .HasDatabaseName("ix_members_document_unique")
+                  .HasFilter("document IS NOT NULL AND is_deleted = false");
+
+            entity.HasIndex(m => new { m.FirstName, m.LastName })
+                  .HasDatabaseName("ix_members_full_name");
+        });
+
+        // 3. Usuarios: relación 1-a-1 estricta con Member y username único activo
+        modelBuilder.Entity<User>(entity =>
+        {
+            entity.HasOne(u => u.Member)
+                  .WithOne(m => m.User)
+                  .HasForeignKey<User>(u => u.MemberId)
+                  .OnDelete(DeleteBehavior.Restrict);
+
+            entity.Property(u => u.MustChangePassword).HasDefaultValue(false);
+
+            entity.HasIndex(u => u.Username)
+                  .IsUnique()
+                  .HasDatabaseName("ix_users_username_unique")
+                  .HasFilter("is_deleted = false");
+        });
+
+        // 4. Estructura organizacional auto-referenciada y membresías sin cascada física
         modelBuilder.Entity<OrganizationStructure>(entity =>
         {
-            // Un Padre tiene muchos Hijos
             entity.HasOne(x => x.Parent)
                   .WithMany(x => x.Children)
                   .HasForeignKey(x => x.ParentId)
-                  .OnDelete(DeleteBehavior.Restrict); // IMPORTANTE: Evita borrado en cascada accidental de ramas enteras
+                  .OnDelete(DeleteBehavior.Restrict);
         });
 
-        // Configuración adicional para OrganizationMember (opcional, EF lo deduce, pero es bueno ser explícito)
         modelBuilder.Entity<OrganizationMember>(entity =>
         {
             entity.HasOne(om => om.Member)
                   .WithMany(m => m.OrganizationMemberships)
                   .HasForeignKey(om => om.MemberId)
-                  .OnDelete(DeleteBehavior.Cascade); // Si se borra el miembro, se borra su asignación
+                  .OnDelete(DeleteBehavior.Restrict);
         });
 
-        // =========================================================
-        // 3. CONVERSIÓN DE ENUMS (WeekDays)
-        // =========================================================
+        // 5. Eventos y Bitácora (soporte multi-sombrero, "No hubo reunión" e índice anti N+1)
         modelBuilder.Entity<Event>()
             .Property(e => e.RecurringDays)
             .HasConversion<string>();
 
-        // =========================================================
-        // 4. MAPEO DE JSONB (PostgreSQL)
-        // =========================================================
-        modelBuilder.Entity<RegistryEvent>()
-            .Property(e => e.DataJson)
-            .HasColumnType("jsonb");
+        modelBuilder.Entity<RegistryEvent>(entity =>
+        {
+            entity.Property(e => e.DataJson).HasColumnType("jsonb");
+            entity.Property(e => e.IsNoMeeting).HasDefaultValue(false);
 
-        modelBuilder.Entity<Member>()
-            .Property(m => m.ExtraData)
-            .HasColumnType("jsonb");
+            entity.HasOne(e => e.OrganizationStructure)
+                  .WithMany()
+                  .HasForeignKey(e => e.OrganizationStructureId)
+                  .OnDelete(DeleteBehavior.Restrict);
 
-        // Configuración para guardar JsonDocument como texto en la BD
+            entity.HasIndex(e => new { e.EventId, e.RecordTypeId, e.LeaderId, e.RegistryDate })
+                  .HasDatabaseName("ix_registry_events_submission_lookup");
+        });
+
+        // 6. Reportes (configuración JSONB)
         modelBuilder.Entity<Report>()
             .Property(r => r.Configuration)
-            .HasColumnType("jsonb") // <--- AGREGAR ESTO PARA POSTGRES
+            .HasColumnType("jsonb")
             .HasConversion(
-                v => v.RootElement.ToString(), // Al guardar: JsonDocument -> String
-                v => JsonDocument.Parse(v, default) // Al leer: String -> JsonDocument
+                v => v.RootElement.ToString(),
+                v => JsonDocument.Parse(v, default)
             );
 
-        //modelBuilder.Entity<Event>()
-        //    .Property(e => e.EvidenceImages)
-        //    .HasColumnType("jsonb"); // <--- IMPORTANTE
+        // 7. Ayuda Visual por módulo (cero hardcode)
+        modelBuilder.Entity<ModuleHelp>(entity =>
+        {
+            entity.HasIndex(h => h.ModuleKey)
+                  .IsUnique()
+                  .HasDatabaseName("ix_module_helps_module_key_unique")
+                  .HasFilter("is_deleted = false");
+
+            entity.Property(h => h.StepsJson).HasColumnType("jsonb");
+            entity.Property(h => h.FaqJson).HasColumnType("jsonb");
+        });
     }
 
-    // Método auxiliar para construir la expresión Lambda dinámicamente (e => !e.IsDeleted)
+    /// <summary>
+    /// Construye dinámicamente la expresión lambda (e => !e.IsDeleted) para el filtro global de EF Core.
+    /// Evita repetir la declaración manual del QueryFilter en cada entidad auditable.
+    /// </summary>
     private static LambdaExpression ConvertFilterExpression(Type entityType)
     {
         var parameter = Expression.Parameter(entityType, "e");
@@ -146,6 +185,10 @@ public class AppDbContext : DbContext
         return Expression.Lambda(equalExpression, parameter);
     }
 
+    /// <summary>
+    /// Intercepta el guardado para poblar automáticamente fechas/usuarios de auditoría y convertir borrados en soft delete.
+    /// Garantiza trazabilidad uniforme en toda tabla heredada de AuditableEntity.
+    /// </summary>
     public override async Task<int> SaveChangesAsync(CancellationToken cancellationToken = default)
     {
         var userId = _httpContextAccessor.HttpContext?.GetUserId();
@@ -162,13 +205,28 @@ public class AppDbContext : DbContext
                     break;
 
                 case EntityState.Modified:
-                    if (!entry.Entity.IsDeleted)
+                    entry.Property(e => e.CreateAt).IsModified = false;
+                    entry.Property(e => e.IdUserCreateAt).IsModified = false;
+
+                    var wasDeleted = entry.Property(e => e.IsDeleted).OriginalValue;
+                    if (!wasDeleted && entry.Entity.IsDeleted)
+                    {
+                        entry.Entity.DeletedAt = now;
+                        entry.Entity.IdUserDeletedAt = userId;
+                    }
+                    else if (wasDeleted && !entry.Entity.IsDeleted)
+                    {
+                        entry.Entity.DeletedAt = null;
+                        entry.Entity.IdUserDeletedAt = null;
+                        entry.Entity.UpdateAt = now;
+                        entry.Entity.IdUserUpdateAt = userId;
+                    }
+                    else if (!entry.Entity.IsDeleted)
                     {
                         entry.Entity.UpdateAt = now;
                         entry.Entity.IdUserUpdateAt = userId;
                     }
                     break;
-
                 case EntityState.Deleted:
                     entry.State = EntityState.Modified;
                     entry.Entity.IsDeleted = true;

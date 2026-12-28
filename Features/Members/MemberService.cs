@@ -1,277 +1,371 @@
-﻿using System.Text.Json;
-using System.Text.Json.Nodes; // <--- NECESARIO
-using IglesiaBackend.Features.OrganizationStructures;
-using System.Security.Claims;
-using IglesiaBackend.Features.Shared.Services;
-
+﻿using IglesiaBackend.Features.OrganizationStructures;
+using IglesiaBackend.Shared.Extensions;
+using IglesiaBackend.Shared.Services;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace IglesiaBackend.Features.Members;
 
+/// <summary>
+/// Servicio de negocio para la gestión del directorio de miembros, preferencias visuales personales y bajas seguras.
+/// Aplica Row-Level Security descendente, cédula única opcional, fotos privadas en Cloudflare R2 y sincronización atómica con Users.
+/// </summary>
 public class MemberService
 {
     private readonly MemberRepository _repository;
     private readonly OrganizationStructureRepository _orgRepository;
     private readonly IHttpContextAccessor _httpContextAccessor;
-    private readonly GitHubStorageService _gitHubStorage; // 🔥 NUEVO
+    private readonly CloudflareR2StorageService _storage;
 
-    public MemberService(MemberRepository repository, OrganizationStructureRepository orgRepository, IHttpContextAccessor httpContextAccessor,
-        GitHubStorageService gitHubStorage)
+    /// <summary>
+    /// Inicializa el servicio inyectando repositorios concretos, contexto HTTP y almacenamiento privado Cloudflare R2.
+    /// </summary>
+    public MemberService(
+        MemberRepository repository,
+        OrganizationStructureRepository orgRepository,
+        IHttpContextAccessor httpContextAccessor,
+        CloudflareR2StorageService storage)
     {
         _repository = repository;
         _orgRepository = orgRepository;
         _httpContextAccessor = httpContextAccessor;
-        _gitHubStorage = gitHubStorage;
+        _storage = storage;
     }
 
-    private async Task<List<int>?> GetAllowedStructureIdsAsync()
+    /// <summary>
+    /// Lista miembros respetando visibilidad descendente (BFS) y resolviendo nombres reales de auditoría en lote.
+    /// </summary>
+    public async Task<List<MemberDto>> GetAllAsync()
     {
-        var user = _httpContextAccessor.HttpContext?.User;
-        if (user == null) return null;
+        var (allowedIds, currentMemberId) = await GetScopeForCurrentUserAsync();
+        var entities = await _repository.GetAllAsync(allowedIds, currentMemberId);
 
-        var role = user.FindFirst(ClaimTypes.Role)?.Value ?? "";
-        if (role.Contains("Admin", StringComparison.OrdinalIgnoreCase) || role.Contains("Super", StringComparison.OrdinalIgnoreCase)) 
-            return null;
+        var auditUserIds = entities
+            .SelectMany(m => new[] { m.IdUserCreateAt, m.IdUserUpdateAt });
+        var auditUsers = await _repository.GetAuditUsernamesAsync(auditUserIds);
 
-        var memberIdClaim = user.FindFirst("memberId")?.Value;
-        if (string.IsNullOrEmpty(memberIdClaim) || !int.TryParse(memberIdClaim, out int memberId))
-            return new List<int>();
-
-        return await _orgRepository.GetDescendingStructureIdsAsync(memberId);
-    }
-    // Reemplaza tu GetAllAsync actual por este:
-    public async Task<List<MemberDto>> GetAllAsync(string userRole, int? currentMemberId)
-    {
-        var entities = await _repository.GetAllAsync(userRole, currentMemberId);
-        return entities.Select(MemberMapper.ToDto).ToList();
+        return entities.Select(m => MemberMapper.ToDto(m, auditUsers)).ToList();
     }
 
-    // public async Task<List<MemberDto>> GetAllAsync()//old
-    // {
-    //     // var allowedIds = await GetAllowedStructureIdsAsync();
-    //     // var members = await _repository.GetAllAsync(allowedIds);
-    //     // return members.Select(MemberMapper.ToDto).ToList();
-    // }
-
+    /// <summary>
+    /// Obtiene el detalle de un miembro verificando que pertenezca a la rama descendente del usuario autenticado (anti-BOLA).
+    /// </summary>
     public async Task<MemberDto?> GetByIdAsync(int id)
     {
         var member = await _repository.GetByIdAsync(id);
-        return member == null ? null : MemberMapper.ToDto(member);
-    }
+        if (member == null) return null;
 
-    public async Task<MemberDto> CreateAsync(MemberCreateUpdateDto dto)
-    {
-        // 1. Convertimos el DTO a Entidad (Datos básicos)
-        var entity = MemberMapper.ToEntity(dto);
-        // 🔥 PROCESAR IMAGEN ANTES DE GUARDAR
-        if (!string.IsNullOrEmpty(dto.PhotoBase64))
+        var (allowedIds, currentMemberId) = await GetScopeForCurrentUserAsync();
+        if (allowedIds != null)
         {
-            entity.PhotoUrl = await _gitHubStorage.UploadImageAsync(dto.PhotoBase64, "members", "photo.jpg");
+            if (member.IsDeleted) return null;
+
+            var isSelf = currentMemberId.HasValue && member.Id == currentMemberId.Value;
+            var inAllowedBranch = member.OrganizationMemberships.Any(om =>
+                !om.IsDeleted && om.IsActive && allowedIds.Contains(om.OrganizationStructureId));
+
+            if (!isSelf && !inAllowedBranch)
+                throw new UnauthorizedAccessException("No tiene permisos para consultar un miembro fuera de su rama organizacional.");
         }
 
-        // 2. CORRECCIÓN: Pasamos la entidad Y la lista de roles al repositorio
-        // El repositorio se encargará de guardar el miembro y luego sus relaciones
-        await _repository.CreateAsync(entity, dto.Roles);
-
-        return MemberMapper.ToDto(entity);
+        var auditUsers = await _repository.GetAuditUsernamesAsync(new[] { member.IdUserCreateAt, member.IdUserUpdateAt });
+        return MemberMapper.ToDto(member, auditUsers);
     }
 
+    /// <summary>
+    /// Crea un nuevo miembro validando cédula única, alcance del líder en estructuras y evitando miembros sueltos.
+    /// </summary>
+    public async Task<MemberDto> CreateAsync(MemberCreateUpdateDto dto)
+    {
+        var normalizedDocument = dto.Document?.Trim();
+        if (!string.IsNullOrWhiteSpace(normalizedDocument)
+            && await _repository.ExistsActiveDocumentAsync(normalizedDocument))
+        {
+            throw new InvalidOperationException($"Ya existe un miembro activo registrado con el documento '{normalizedDocument}'.");
+        }
+
+        var rolesToAssign = (dto.Roles ?? new List<MemberRoleAssignmentDto>()).ToList();
+        var (allowedIds, currentMemberId) = await GetScopeForCurrentUserAsync();
+
+        if (allowedIds != null)
+        {
+            if (rolesToAssign.Any(r => !allowedIds.Contains(r.StructureId)))
+                throw new UnauthorizedAccessException("No puede asignar un miembro a estructuras fuera de su rama descendente.");
+        }
+
+        if (rolesToAssign.Count == 0 && currentMemberId.HasValue)
+        {
+            var defaultStructureId = await _repository.ResolveDefaultChurchStructureIdAsync(currentMemberId.Value);
+            var defaultRoleId = await _repository.ResolveDefaultBaseRoleIdAsync();
+
+            if (defaultStructureId.HasValue && defaultRoleId.HasValue)
+            {
+                rolesToAssign.Add(new MemberRoleAssignmentDto
+                {
+                    StructureId = defaultStructureId.Value,
+                    RoleId = defaultRoleId.Value
+                });
+            }
+        }
+
+        var entity = MemberMapper.ToEntity(dto);
+
+        if (!string.IsNullOrEmpty(dto.PhotoBase64))
+        {
+            entity.PhotoUrl = await _storage.UploadImageAsync(dto.PhotoBase64, "members", "photo.jpg");
+        }
+
+        var created = await _repository.CreateAsync(entity, rolesToAssign);
+        var auditUsers = await _repository.GetAuditUsernamesAsync(new[] { created.IdUserCreateAt, created.IdUserUpdateAt });
+
+        return MemberMapper.ToDto(created, auditUsers);
+    }
+
+    /// <summary>
+    /// Actualiza los datos y cargos de un miembro verificando unicidad de cédula si fue diligenciada.
+    /// </summary>
     public async Task<bool> UpdateAsync(int id, MemberCreateUpdateDto dto)
     {
         var entity = await _repository.GetByIdAsync(id);
         if (entity == null) return false;
 
-        // 1. Actualizamos los datos básicos en la entidad
-        MemberMapper.UpdateEntity(entity, dto);
-        // 🔥 PROCESAR IMAGEN ANTES DE GUARDAR
-        if (!string.IsNullOrEmpty(dto.PhotoBase64))
+        var normalizedDocument = dto.Document?.Trim();
+        if (!string.IsNullOrWhiteSpace(normalizedDocument)
+            && await _repository.ExistsActiveDocumentAsync(normalizedDocument, excludeMemberId: id))
         {
-            entity.PhotoUrl = await _gitHubStorage.UploadImageAsync(dto.PhotoBase64, "members", "photo.jpg");
+            throw new InvalidOperationException($"Ya existe otro miembro activo con el documento '{normalizedDocument}'.");
         }
 
-        // 2. CORRECCIÓN: Pasamos la entidad Y la nueva lista de roles
-        // El repositorio borrará los roles viejos y pondrá los nuevos
-        await _repository.UpdateAsync(entity, dto.Roles);
+        MemberMapper.UpdateEntity(entity, dto);
 
+        if (!string.IsNullOrEmpty(dto.PhotoBase64))
+        {
+            entity.PhotoUrl = await _storage.UploadImageAsync(dto.PhotoBase64, "members", "photo.jpg");
+        }
+
+        await _repository.UpdateAsync(entity, dto.Roles ?? new List<MemberRoleAssignmentDto>());
         return true;
     }
 
+    /// <summary>
+    /// Actualiza exclusivamente el bloque ui_config personal del usuario autenticado dentro de su Member.ExtraData.
+    /// Permite guardar tema, colores y densidad a cualquier rol sin conceder edición general de miembros.
+    /// </summary>
+    public async Task<bool> UpdateMyUiConfigAsync(JsonElement uiConfig)
+    {
+        var currentMemberId = _httpContextAccessor.HttpContext?.GetMemberId()
+            ?? throw new UnauthorizedAccessException("El usuario autenticado no tiene un perfil de miembro asociado.");
+
+        var entity = await _repository.GetByIdAsync(currentMemberId);
+        if (entity == null || entity.IsDeleted) return false;
+
+        var rootObject = ParseExtraDataObject(entity.ExtraData);
+        rootObject["ui_config"] = JsonNode.Parse(uiConfig.GetRawText());
+
+        entity.ExtraData = JsonDocument.Parse(rootObject.ToJsonString());
+        await _repository.UpdateSimpleAsync(entity);
+        return true;
+    }
+
+    /// <summary>
+    /// Da de baja lógica al miembro desactivando automáticamente su usuario vinculado en la misma transacción.
+    /// </summary>
     public async Task<bool> DeleteAsync(int id)
     {
         var entity = await _repository.GetByIdAsync(id);
-        if (entity == null) return false;
+        if (entity == null || entity.IsDeleted) return false;
 
-        await _repository.DeleteAsync(entity);
+        AppendStatusLog(entity, "Accion: Dado de baja");
+        await _repository.DeactivateWithUserAsync(entity);
         return true;
     }
 
+    /// <summary>
+    /// Alterna el estado lógico del miembro: la baja desactiva al User atómicamente; la reactivación NO reactiva al User.
+    /// Registra la trazabilidad en extra_data["attributes"] con marca de tiempo UTC.
+    /// </summary>
     public async Task<bool> ToggleStatusAsync(int id)
     {
         var entity = await _repository.GetByIdAsync(id);
         if (entity == null) return false;
 
-        // 1. Determinar textos
         bool isReactivating = entity.IsDeleted;
-        string actionText = isReactivating
-            ? $"Accion: Dado de alta por admin"
-            : $"Accion: Dado de baja por admin";
-        string dateText = $"Fecha: {DateTime.Now:yyyy-MM-dd HH:mm}";
-
-        // 2. MANIPULACIÓN DEL JSON CON JsonNode (Mucho más fácil)
-        JsonNode rootNode;
-
-        // Si es nulo o vacío, creamos un objeto nuevo vacio
-        if (entity.ExtraData == null)
-        {
-            rootNode = new JsonObject();
-        }
-        else
-        {
-            try
-            {
-                rootNode = JsonNode.Parse(entity.ExtraData.RootElement.GetRawText());
-            }
-            catch
-            {
-                // Si el JSON está corrupto, iniciamos uno nuevo
-                rootNode = new JsonObject();
-            }
-        }
-
-        // 🔥 CORRECCIÓN AQUÍ 🔥
-        // Intentamos convertirlo a Objeto. Si rootNode es un Array (como "[null]"), esto devolverá null.
-        var jsonObject = rootNode as JsonObject;
-
-        // Si no era un objeto (era null o era un Array basura), creamos uno limpio.
-        if (jsonObject == null)
-        {
-            jsonObject = new JsonObject();
-        }
-
-        // 3. Obtener o Crear el Array "items"
-        if (!jsonObject.ContainsKey("items") || jsonObject["items"] == null)
-        {
-            jsonObject["items"] = new JsonArray();
-        }
-
-        var itemsArray = jsonObject["items"]!.AsArray();
-
-        // 4. Agregar el nuevo log
-        // JsonNode permite agregar objetos anónimos directamente
-        itemsArray.Add(new
-        {
-            category = "System Log",
-            key = "Status Change",
-            value = $"{actionText} | {dateText}"
-        });
-
-        // 5. Guardar de vuelta en la entidad (Convertir Node -> Document)
-        entity.ExtraData = JsonDocument.Parse(jsonObject.ToJsonString());
 
         if (isReactivating)
         {
-            // SI VAMOS A REACTIVAR:
+            if (!string.IsNullOrWhiteSpace(entity.Document)
+                && await _repository.ExistsActiveDocumentAsync(entity.Document, excludeMemberId: id))
+            {
+                throw new InvalidOperationException($"No se puede reactivar: ya existe otro miembro activo con el documento '{entity.Document}'.");
+            }
+
+            AppendStatusLog(entity, "Accion: Reactivado por SuperAdmin");
             entity.IsDeleted = false;
-            if (entity.User != null) entity.User.IsDeleted = false;
-            await _repository.UpdateSimpleAsync(entity); // Guardado normal
+            entity.DeletedAt = null;
+            entity.IdUserDeletedAt = null;
+
+            await _repository.UpdateSimpleAsync(entity);
         }
         else
         {
-            // 🔥 SI VAMOS A DAR DE BAJA:
-            // Usamos DeleteAsync para que el DbContext dispare la auditoría (DeletedAt, IdUserDeletedAt)
-            // Primero, actualizamos el ExtraData (el log) usando Update Simple
-            await _repository.UpdateSimpleAsync(entity);
-
-            // Y luego lo mandamos a "borrar"
-            await _repository.DeleteAsync(entity);
-
-            // Nota: Para el 'entity.User', lo ideal sería que también lo pases 
-            // por un _userRepository.DeleteAsync(entity.User) si quisieras auditarlo,
-            // pero si usas el Update manual como lo tenías, al menos funcionará.
-            if (entity.User != null)
-            {
-                entity.User.IsDeleted = true;
-                // Asumiendo que DbContext guardará esto como un Update para el usuario
-            }
+            AppendStatusLog(entity, "Accion: Dado de baja por SuperAdmin");
+            await _repository.DeactivateWithUserAsync(entity);
         }
 
         return true;
     }
-    public async Task<int> BulkCreateAsync(List<MemberCreateUpdateDto> dtos)
-    {
-        var entities = new List<Member>();
 
-        foreach (var dto in dtos)
-        {
-            var entity = MemberMapper.ToEntity(dto);
-
-            // Si en el Excel venían roles, los amarramos de una vez
-            if (dto.Roles != null && dto.Roles.Any())
-            {
-                foreach (var role in dto.Roles)
-                {
-                    entity.OrganizationMemberships.Add(new IglesiaBackend.Features.OrganizationMembers.OrganizationMember
-                    {
-                        OrganizationStructureId = role.StructureId,
-                        ChurchFunctionRoleId = role.RoleId,
-                        IsActive = true,
-                        IsDeleted = false
-                    });
-                }
-            }
-            entities.Add(entity);
-        }
-
-        return await _repository.BulkCreateAsync(entities);
-    }
-    // ==========================================
-    // LÓGICA DE CARGA MASIVA (UPSERT)
-    // ==========================================
+    /// <summary>
+    /// Procesa la carga masiva respetando alcance del rol: Admin/SuperAdmin hacen upsert; Lider solo crea miembros nuevos.
+    /// Asigna automáticamente la sede destino (o sede raíz del líder) cuando una fila no trae estructura específica.
+    /// </summary>
     public async Task<int> BulkUpsertAsync(MemberBulkDto bulkDto)
     {
+        var isAdminOrSuper = _httpContextAccessor.HttpContext?.IsAdminOrSuperAdmin() == true;
+        var (allowedIds, currentMemberId) = await GetScopeForCurrentUserAsync();
+
+        int? fallbackStructureId = bulkDto.TargetStructureId;
+        if (!fallbackStructureId.HasValue && currentMemberId.HasValue)
+        {
+            fallbackStructureId = await _repository.ResolveDefaultChurchStructureIdAsync(currentMemberId.Value);
+        }
+
+        if (!isAdminOrSuper && fallbackStructureId.HasValue && allowedIds != null && !allowedIds.Contains(fallbackStructureId.Value))
+            throw new UnauthorizedAccessException("La sede o estructura destino seleccionada está fuera de su rama organizacional.");
+
+        var defaultRoleId = await _repository.ResolveDefaultBaseRoleIdAsync();
         int processedCount = 0;
 
         foreach (var dto in bulkDto.Members)
         {
-            // Protección: Ignorar filas del Excel que no tengan Nombre
             if (string.IsNullOrWhiteSpace(dto.FirstName)) continue;
 
-            // 1. Si no tiene cédula, no podemos compararlo. Lo creamos como nuevo directamente.
-            if (string.IsNullOrWhiteSpace(dto.Document))
+            var rolesToAssign = (dto.Roles ?? new List<MemberRoleAssignmentDto>()).ToList();
+            if (!isAdminOrSuper && allowedIds != null && rolesToAssign.Any(r => !allowedIds.Contains(r.StructureId)))
+                throw new UnauthorizedAccessException("El archivo contiene asignaciones de estructura fuera de su rama organizacional.");
+
+            if (rolesToAssign.Count == 0 && fallbackStructureId.HasValue && defaultRoleId.HasValue)
+            {
+                rolesToAssign.Add(new MemberRoleAssignmentDto
+                {
+                    StructureId = fallbackStructureId.Value,
+                    RoleId = defaultRoleId.Value
+                });
+            }
+
+            var normalizedDocument = dto.Document?.Trim();
+            if (string.IsNullOrWhiteSpace(normalizedDocument))
             {
                 var newEntity = MemberMapper.ToEntity(dto);
-                await _repository.CreateAsync(newEntity, dto.Roles);
+                await _repository.CreateAsync(newEntity, rolesToAssign);
                 processedCount++;
                 continue;
             }
 
-            // 2. Buscar si ya existe por Cédula (Documento)
-            var existingEntity = await _repository.GetByDocumentAsync(dto.Document);
-
+            var existingEntity = await _repository.GetByDocumentAsync(normalizedDocument);
             if (existingEntity != null)
             {
-                // 🔥 REGLA 1: Si existe, lo actualizamos.
-                // 🔥 REGLA 2: Si está dado de baja, se queda dado de baja.
+                if (!isAdminOrSuper) continue;
+
                 bool wasDeleted = existingEntity.IsDeleted;
-
-                // Actualizamos los datos básicos
                 MemberMapper.UpdateEntity(existingEntity, dto);
-                
-                // Blindaje: Forzamos a mantener su estado de auditoría original
-                existingEntity.IsDeleted = wasDeleted; 
+                existingEntity.IsDeleted = wasDeleted;
 
-                // Usamos la magia de tu "Smart Sync" en el Repositorio para fusionar los cargos/roles
-                await _repository.UpdateAsync(existingEntity, dto.Roles);
+                await _repository.UpdateAsync(existingEntity, rolesToAssign);
             }
             else
             {
-                // 🔥 REGLA 3: Si no existe, se inserta como nuevo y activo.
                 var newEntity = MemberMapper.ToEntity(dto);
-                await _repository.CreateAsync(newEntity, dto.Roles);
+                await _repository.CreateAsync(newEntity, rolesToAssign);
             }
 
             processedCount++;
         }
 
         return processedCount;
+    }
+
+    /// <summary>
+    /// Determina el alcance jerárquico del usuario autenticado usando un único recorrido BFS compartido.
+    /// Retorna allowedIds = null para SuperAdmin/Admin (acceso global) o la lista de IDs permitidos para Lider.
+    /// </summary>
+    private async Task<(List<int>? AllowedStructureIds, int? CurrentMemberId)> GetScopeForCurrentUserAsync()
+    {
+        var context = _httpContextAccessor.HttpContext;
+        if (context == null) return (new List<int>(), null);
+
+        var currentMemberId = context.GetMemberId();
+        if (context.IsAdminOrSuperAdmin())
+            return (null, currentMemberId);
+
+        if (!currentMemberId.HasValue)
+            return (new List<int>(), null);
+
+        var allowedIds = await _orgRepository.GetDescendingStructureIdsAsync(currentMemberId.Value);
+        return (allowedIds, currentMemberId);
+    }
+
+    /// <summary>
+    /// Agrega un registro de auditoría en extra_data["attributes"] usando UTC y conservando ui_config y atributos previos.
+    /// </summary>
+    private static void AppendStatusLog(Member entity, string actionText)
+    {
+        var rootObject = ParseExtraDataObject(entity.ExtraData);
+
+        if (rootObject["attributes"] is not JsonArray attributesArray)
+        {
+            attributesArray = new JsonArray();
+            rootObject["attributes"] = attributesArray;
+        }
+
+        attributesArray.Add(new JsonObject
+        {
+            ["category"] = "System Log",
+            ["key"] = "Status Change",
+            ["value"] = $"{actionText} | Fecha UTC: {DateTime.UtcNow:yyyy-MM-dd HH:mm}"
+        });
+
+        entity.ExtraData = JsonDocument.Parse(rootObject.ToJsonString());
+    }
+
+    /// <summary>
+    /// Parsea ExtraData como JsonObject seguro y migra el arreglo heredado "items" hacia la clave canónica "attributes".
+    /// </summary>
+    private static JsonObject ParseExtraDataObject(JsonDocument? extraData)
+    {
+        JsonObject? jsonObject = null;
+
+        if (extraData != null)
+        {
+            try
+            {
+                jsonObject = JsonNode.Parse(extraData.RootElement.GetRawText()) as JsonObject;
+            }
+            catch
+            {
+                jsonObject = null;
+            }
+        }
+
+        jsonObject ??= new JsonObject();
+
+        if (jsonObject["items"] is JsonArray legacyItems)
+        {
+            if (jsonObject["attributes"] is not JsonArray attributesArray)
+            {
+                attributesArray = new JsonArray();
+                jsonObject["attributes"] = attributesArray;
+            }
+
+            foreach (var item in legacyItems)
+            {
+                if (item != null)
+                    attributesArray.Add(item.DeepClone());
+            }
+
+            jsonObject.Remove("items");
+        }
+
+        return jsonObject;
     }
 }

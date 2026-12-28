@@ -15,7 +15,6 @@
 /home/pc/development/vidaPlenaProyect/backend/IglesiaBackend/bin/Debug/net10.0/IglesiaBackend.runtimeconfig.json
 /home/pc/development/vidaPlenaProyect/backend/IglesiaBackend/bin/Debug/net10.0/IglesiaBackend.dll
 /home/pc/development/vidaPlenaProyect/backend/IglesiaBackend/bin/Debug/net10.0/IglesiaBackend.pdb
-/home/pc/development/vidaPlenaProyect/backend/IglesiaBackend/bin/Debug/net10.0/AutoMapper.dll
 /home/pc/development/vidaPlenaProyect/backend/IglesiaBackend/bin/Debug/net10.0/EFCore.BulkExtensions.Core.dll
 /home/pc/development/vidaPlenaProyect/backend/IglesiaBackend/bin/Debug/net10.0/EFCore.BulkExtensions.PostgreSql.dll
 /home/pc/development/vidaPlenaProyect/backend/IglesiaBackend/bin/Debug/net10.0/EFCore.NamingConventions.dll
@@ -140,3 +139,7 @@
 /home/pc/development/vidaPlenaProyect/backend/IglesiaBackend/obj/Debug/net10.0/IglesiaBackend.pdb
 /home/pc/development/vidaPlenaProyect/backend/IglesiaBackend/obj/Debug/net10.0/IglesiaBackend.genruntimeconfig.cache
 /home/pc/development/vidaPlenaProyect/backend/IglesiaBackend/obj/Debug/net10.0/ref/IglesiaBackend.dll
+/home/pc/development/vidaPlenaProyect/backend/IglesiaBackend/bin/Debug/net10.0/AWSSDK.Core.dll
+/home/pc/development/vidaPlenaProyect/backend/IglesiaBackend/bin/Debug/net10.0/AWSSDK.Extensions.Numerics.dll
+/home/pc/development/vidaPlenaProyect/backend/IglesiaBackend/bin/Debug/net10.0/AWSSDK.S3.dll
+/home/pc/development/vidaPlenaProyect/backend/IglesiaBackend/bin/Debug/net10.0/System.IO.Hashing.dll

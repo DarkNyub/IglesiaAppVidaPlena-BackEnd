@@ -1,12 +1,23 @@
-﻿using IglesiaBackend.Features.Members;
-using IglesiaBackend.Features.OrganizationMembers;
+﻿namespace IglesiaBackend.Features.Members;
 
-namespace IglesiaBackend.Features.Members;
-
+/// <summary>
+/// Mapper estático concreto para transformar entidades Member hacia/desde DTOs.
+/// Centraliza el ordenamiento jerárquico de cargos (AuthorityLevel), la auditoría legible y la normalización de cédula.
+/// </summary>
 public static class MemberMapper
 {
-    public static MemberDto ToDto(Member entity)
+    /// <summary>
+    /// Proyecta un Member a MemberDto ordenando sus cargos de mayor a menor AuthorityLevel y resolviendo auditoría.
+    /// El primer cargo de la lista resultante representa el cargo principal del miembro en tarjetas y PDFs.
+    /// </summary>
+    public static MemberDto ToDto(Member entity, Dictionary<int, string>? auditUsers = null)
     {
+        var orderedMemberships = entity.OrganizationMemberships?
+            .Where(x => x.IsActive && !x.IsDeleted)
+            .OrderByDescending(x => x.ChurchFunctionRole?.AuthorityLevel ?? 0)
+            .ThenBy(x => x.OrganizationStructure?.Name)
+            .ToList() ?? new List<OrganizationMembers.OrganizationMember>();
+
         return new MemberDto
         {
             Id = entity.Id,
@@ -18,78 +29,86 @@ public static class MemberMapper
             Address = entity.Address,
             BirthDate = entity.BirthDate,
             PhotoUrl = entity.PhotoUrl,
-
-            // JSONB directo (Entity -> DTO)
             ExtraData = entity.ExtraData,
-
-            IsDeleted = entity.IsDeleted, // <--- MAPEO
-
-            // Si el repositorio hizo .Include(x => x.User), entity.User NO será null
-            LinkedUser = entity.User != null ? new MemberLinkedUserDto
-            {
-                Id = entity.User.Id,
-                Username = entity.User.Username
-            } : null,
-
-            // --- MAPEO DE ROLES DETALLADO (Para edición y lógica) ---
-            Roles = entity.OrganizationMemberships?
-                .Where(x => x.IsActive && !x.IsDeleted) // <--- 🔥 AGREGA !x.IsDeleted
+            IsDeleted = entity.IsDeleted,
+            CreatedDate = entity.CreateAt,
+            CreatedBy = ResolveAuditUser(entity.IdUserCreateAt, auditUsers),
+            LastModifiedDate = entity.UpdateAt,
+            LastModifiedBy = ResolveAuditUser(entity.IdUserUpdateAt, auditUsers),
+            LinkedUser = entity.User != null && !entity.User.IsDeleted
+                ? new MemberLinkedUserDto
+                {
+                    Id = entity.User.Id,
+                    Username = entity.User.Username,
+                    IsActive = entity.User.IsActive
+                }
+                : null,
+            Roles = orderedMemberships
                 .Select(x => new MemberRoleDto
                 {
                     OrganizationStructureId = x.OrganizationStructureId,
                     OrganizationName = x.OrganizationStructure?.Name ?? "Desconocido",
                     ChurchFunctionRoleId = x.ChurchFunctionRoleId,
-                    RoleName = x.ChurchFunctionRole?.Name ?? "Desconocido"
+                    RoleName = x.ChurchFunctionRole?.Name ?? "Desconocido",
+                    AuthorityLevel = x.ChurchFunctionRole?.AuthorityLevel ?? 0
                 })
-                .ToList() ?? new List<MemberRoleDto>(),
-
-            // --- RESUMEN DE TEXTO (Para mostrar rápido en tablas) ---
-            RolesSummary = entity.OrganizationMemberships?
-                .Where(x => x.IsActive && !x.IsDeleted) // <--- 🔥 AGREGA !x.IsDeleted AQUÍ TAMBIÉN
+                .ToList(),
+            RolesSummary = orderedMemberships
                 .Select(x => $"{x.ChurchFunctionRole?.Name ?? "Rol"} en {x.OrganizationStructure?.Name ?? "Estructura"}")
-                .ToList() ?? new List<string>()
+                .ToList()
         };
     }
 
+    /// <summary>
+    /// Construye una nueva entidad Member limpiando espacios y convirtiendo cédulas vacías a null.
+    /// </summary>
     public static Member ToEntity(MemberCreateUpdateDto dto)
     {
-        // Nota: Los Roles se procesan en el Repositorio/Servicio, no aquí,
-        // porque requieren acceso al DbContext para crear las relaciones.
         return new Member
         {
-            FirstName = dto.FirstName,
-            LastName = dto.LastName,
-            Document = dto.Document,
-
-            // CORREGIDO: Phone
-            Phone = dto.Phone,
-
-            Email = dto.Email,
-            Address = dto.Address,
+            FirstName = dto.FirstName.Trim(),
+            LastName = dto.LastName.Trim(),
+            Document = NormalizeOptionalText(dto.Document),
+            Phone = NormalizeOptionalText(dto.Phone),
+            Email = NormalizeOptionalText(dto.Email),
+            Address = NormalizeOptionalText(dto.Address),
             BirthDate = dto.BirthDate,
-
-            // JSONB directo
-            ExtraData = dto.ExtraData,
-
+            ExtraData = dto.ExtraData
         };
     }
 
+    /// <summary>
+    /// Aplica los cambios permitidos del DTO sobre una entidad Member existente manteniendo la normalización de campos.
+    /// </summary>
     public static void UpdateEntity(Member entity, MemberCreateUpdateDto dto)
     {
-        entity.FirstName = dto.FirstName;
-        entity.LastName = dto.LastName;
-        entity.Document = dto.Document;
-
-        // CORREGIDO: Actualización de Phone
-        entity.Phone = dto.Phone;
-
-        entity.Email = dto.Email;
-        entity.Address = dto.Address;
+        entity.FirstName = dto.FirstName.Trim();
+        entity.LastName = dto.LastName.Trim();
+        entity.Document = NormalizeOptionalText(dto.Document);
+        entity.Phone = NormalizeOptionalText(dto.Phone);
+        entity.Email = NormalizeOptionalText(dto.Email);
+        entity.Address = NormalizeOptionalText(dto.Address);
         entity.BirthDate = dto.BirthDate;
-
-        // Actualización del JSONB completo
         entity.ExtraData = dto.ExtraData;
+    }
 
-        //entity.IsDeleted = dto.IsDeleted; // <--- ACTUALIZACIÓN
+    /// <summary>
+    /// Traduce un identificador numérico de usuario de auditoría al nombre legible si existe en el diccionario cargado.
+    /// </summary>
+    private static string? ResolveAuditUser(int? userId, Dictionary<int, string>? auditUsers)
+    {
+        if (!userId.HasValue) return null;
+        if (auditUsers != null && auditUsers.TryGetValue(userId.Value, out var displayName))
+            return displayName;
+        return $"Usuario #{userId.Value}";
+    }
+
+    /// <summary>
+    /// Recorta espacios de textos opcionales y devuelve null si queda vacío para respetar índices únicos parciales.
+    /// </summary>
+    private static string? NormalizeOptionalText(string? value)
+    {
+        var trimmed = value?.Trim();
+        return string.IsNullOrWhiteSpace(trimmed) ? null : trimmed;
     }
 }

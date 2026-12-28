@@ -1,93 +1,52 @@
 ﻿using IglesiaBackend.Features.SystemRoles.Dtos;
-using System.Security.Claims;
 
 namespace IglesiaBackend.Features.SystemRoles;
 
+/// <summary>
+/// Servicio de solo lectura para el catálogo de roles técnicos del sistema.
+/// Absorbe el mapeo directo a DTO y excluye roles dados de baja u obsoletos.
+/// </summary>
 public class SystemRoleService
 {
     private readonly SystemRoleRepository _repository;
-    private readonly IHttpContextAccessor _httpContextAccessor;
 
-    public SystemRoleService(
-        SystemRoleRepository repository,
-        IHttpContextAccessor httpContextAccessor)
+    /// <summary>
+    /// Inicializa el servicio inyectando el repositorio concreto de roles del sistema.
+    /// </summary>
+    public SystemRoleService(SystemRoleRepository repository)
     {
         _repository = repository;
-        _httpContextAccessor = httpContextAccessor;
     }
 
-    private int GetUserIdFromJwt()
-    {
-        var userId = _httpContextAccessor.HttpContext?
-            .User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
-
-        if (string.IsNullOrEmpty(userId))
-            throw new UnauthorizedAccessException("Invalid JWT token");
-
-        return int.Parse(userId);
-    }
-
+    /// <summary>
+    /// Retorna la lista de roles técnicos activos ordenados por identificador para poblar selectores y vistas informativas.
+    /// </summary>
     public async Task<List<SystemRoleDto>> GetAllAsync()
     {
-        var roles = await _repository.GetAllAsync();
-        return roles.Select(SystemRoleMapper.ToDto).ToList();
+        var entities = await _repository.GetAllAsync();
+        return entities
+            .Where(r => !r.IsDeleted)
+            .Select(MapToDto)
+            .ToList();
     }
 
+    /// <summary>
+    /// Retorna un rol técnico activo por su identificador o null si no existe o fue depurado.
+    /// </summary>
     public async Task<SystemRoleDto?> GetByIdAsync(int id)
     {
-        var role = await _repository.GetByIdAsync(id);
-        return role == null ? null : SystemRoleMapper.ToDto(role);
-    }
-
-    public async Task<SystemRoleDto> CreateAsync(CreateUpdateSystemRoleDto dto)
-    {
-        // Validamos Auth (aunque el Controller ya tiene [Authorize])
-        _ = GetUserIdFromJwt();
-
-        if (!string.IsNullOrWhiteSpace(dto.Name))
-        {
-            var existing = await _repository.GetByNameAsync(dto.Name);
-            if (existing != null)
-                throw new InvalidOperationException($"El rol de sistema '{dto.Name}' ya existe.");
-        }
-
-        var entity = SystemRoleMapper.ToEntity(dto);
-        await _repository.AddAsync(entity);
-
-        return SystemRoleMapper.ToDto(entity);
-    }
-
-    public async Task<bool> UpdateAsync(int id, CreateUpdateSystemRoleDto dto)
-    {
-        _ = GetUserIdFromJwt();
-
         var entity = await _repository.GetByIdAsync(id);
-        if (entity == null) return false;
-
-        SystemRoleMapper.UpdateEntity(entity, dto);
-        await _repository.UpdateAsync(entity);
-
-        return true;
+        return entity == null || entity.IsDeleted ? null : MapToDto(entity);
     }
 
-    public async Task<bool> DeleteAsync(int id)
+    /// <summary>
+    /// Proyecta la entidad SystemRole al DTO de lectura sin requerir un archivo Mapper independiente.
+    /// </summary>
+    private static SystemRoleDto MapToDto(SystemRole entity) => new()
     {
-        _ = GetUserIdFromJwt();
-
-        var entity = await _repository.GetByIdAsync(id);
-        if (entity == null) return false;
-
-        await _repository.DeleteAsync(entity);
-        return true;
-    }
-    // 🔥 EL MÉTODO DE RESTAURAR QUE FALTABA
-    public async Task<bool> RestoreAsync(int id)
-    {
-        var entity = await _repository.GetByIdAsync(id);
-        if (entity == null) return false;
-
-        entity.IsDeleted = false; // Revivir
-        await _repository.UpdateSimpleAsync(entity);
-        return true;
-    }
+        Id = entity.Id,
+        Name = entity.Name,
+        Description = entity.Description,
+        IsDeleted = entity.IsDeleted
+    };
 }

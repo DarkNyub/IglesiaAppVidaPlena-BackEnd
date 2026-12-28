@@ -1,0 +1,190 @@
+### ============================================================================
+### SMOKE TEST MULTI-ROL — SPRINT 1 (ESTABILIZACIÓN Y BLINDAJE BACKEND)
+### Ajusta los usuarios/contraseñas e IDs reales de tu entorno local antes de ejecutar.
+### ============================================================================
+@baseUrl = http://localhost:5009
+@superAdminUser = TU_SUPERADMIN
+@superAdminPass = TU_CLAVE_SUPERADMIN
+@adminUser = TU_ADMIN
+@adminPass = TU_CLAVE_ADMIN
+@facilitadorUser = TU_FACILITADOR_NIVEL_80
+@facilitadorPass = TU_CLAVE_FACILITADOR
+@liderUser = TU_LIDER_NIVEL_50
+@liderPass = TU_CLAVE_LIDER
+
+### ----------------------------------------------------------------------------
+### 1. PERÍMETRO PÚBLICO Y CIERRE DE BRECHAS
+### ----------------------------------------------------------------------------
+
+### 1.1 Health check anónimo -> ESPERADO: 200 OK
+GET {{baseUrl}}/health
+
+### 1.2 Endpoint generate-pass-hash eliminado -> ESPERADO: 404 Not Found
+GET {{baseUrl}}/api/auth/generate-pass-hash?password=test
+
+### 1.3 Lista blanca en settings/public -> ESPERADO: 200 OK (SIN MIN_AUTHORITY_LEVEL_REPORTS ni REPORT_EDIT_WINDOW_HOURS)
+GET {{baseUrl}}/api/settings/public
+
+### 1.4 Login con credenciales inválidas -> ESPERADO: 401 Unauthorized
+POST {{baseUrl}}/api/auth/login
+Content-Type: application/json
+
+{
+  "username": "usuario_inexistente",
+  "password": "incorrecta"
+}
+
+### ----------------------------------------------------------------------------
+### 2. AUTENTICACIÓN MULTI-ROL (CAPTURA DE TOKENS)
+### ----------------------------------------------------------------------------
+
+### 2.1 Login SuperAdmin -> ESPERADO: 200 OK (canAccessReports = true)
+# @name loginSuperAdmin
+POST {{baseUrl}}/api/auth/login
+Content-Type: application/json
+
+{
+  "username": "{{superAdminUser}}",
+  "password": "{{superAdminPass}}"
+}
+
+@tokenSuper = {{loginSuperAdmin.response.body.token}}
+
+### 2.2 Login Admin -> ESPERADO: 200 OK (canAccessReports = true)
+# @name loginAdmin
+POST {{baseUrl}}/api/auth/login
+Content-Type: application/json
+
+{
+  "username": "{{adminUser}}",
+  "password": "{{adminPass}}"
+}
+
+@tokenAdmin = {{loginAdmin.response.body.token}}
+
+### 2.3 Login Facilitador (AuthorityLevel >= 80) -> ESPERADO: 200 OK (canAccessReports = true)
+# @name loginFacilitador
+POST {{baseUrl}}/api/auth/login
+Content-Type: application/json
+
+{
+  "username": "{{facilitadorUser}}",
+  "password": "{{facilitadorPass}}"
+}
+
+@tokenFacilitador = {{loginFacilitador.response.body.token}}
+
+### 2.4 Login Líder de Grupo (AuthorityLevel < 80) -> ESPERADO: 200 OK (canAccessReports = false)
+# @name loginLider
+POST {{baseUrl}}/api/auth/login
+Content-Type: application/json
+
+{
+  "username": "{{liderUser}}",
+  "password": "{{liderPass}}"
+}
+
+@tokenLider = {{loginLider.response.body.token}}
+
+### ----------------------------------------------------------------------------
+### 3. MATRIZ DE SEGURIDAD OWASP A01 (ESPERADO: 403 FORBIDDEN / 405)
+### ----------------------------------------------------------------------------
+
+### 3.1 Lider intenta leer/modificar user-system-roles -> ESPERADO: 403 Forbidden
+GET {{baseUrl}}/api/user-system-roles
+Authorization: Bearer {{tokenLider}}
+
+### 3.2 Admin intenta acceder a user-system-roles -> ESPERADO: 403 Forbidden
+GET {{baseUrl}}/api/user-system-roles
+Authorization: Bearer {{tokenAdmin}}
+
+### 3.3 Admin intenta editar settings globales -> ESPERADO: 403 Forbidden
+PUT {{baseUrl}}/api/settings
+Authorization: Bearer {{tokenAdmin}}
+Content-Type: application/json
+
+[
+  { "key": "FIRST_DAY_OF_WEEK", "value": "7" }
+]
+
+### 3.4 Lider intenta subir imagen global -> ESPERADO: 403 Forbidden
+POST {{baseUrl}}/api/settings/upload-system-image
+Authorization: Bearer {{tokenLider}}
+Content-Type: application/json
+
+{
+  "base64Image": "dGVzdA==",
+  "type": "sys_login_logo"
+}
+
+### 3.5 Lider intenta editar un miembro vía PUT /api/members/{id} -> ESPERADO: 403 Forbidden
+PUT {{baseUrl}}/api/members/1
+Authorization: Bearer {{tokenLider}}
+Content-Type: application/json
+
+{
+  "firstName": "Intento",
+  "lastName": "Bloqueado"
+}
+
+### 3.6 Lider nivel < 80 intenta listar reportes -> ESPERADO: 403 Forbidden
+GET {{baseUrl}}/api/reports
+Authorization: Bearer {{tokenLider}}
+
+### 3.7 Intento de borrar reporte en bitácora (retirado por regla de negocio) -> ESPERADO: 405 Method Not Allowed
+DELETE {{baseUrl}}/api/registry-events/1
+Authorization: Bearer {{tokenSuper}}
+
+### 3.8 Intento de crear rol en SystemRoles (solo lectura) -> ESPERADO: 405 Method Not Allowed
+POST {{baseUrl}}/api/system-roles
+Authorization: Bearer {{tokenSuper}}
+Content-Type: application/json
+
+{
+  "name": "RolIlegal",
+  "description": "No debe permitirse"
+}
+
+### ----------------------------------------------------------------------------
+### 4. FLUJOS OPERATIVOS VALIDOS Y REGLAS DE NEGOCIO
+### ----------------------------------------------------------------------------
+
+### 4.1 Lider guarda su propia configuración visual -> ESPERADO: 204 No Content
+PUT {{baseUrl}}/api/members/me/ui-config
+Authorization: Bearer {{tokenLider}}
+Content-Type: application/json
+
+{
+  "uiConfig": {
+    "theme_mode": "dark",
+    "size_level": 3
+  }
+}
+
+### 4.2 SuperAdmin verifica lectura de todos los settings -> ESPERADO: 200 OK
+GET {{baseUrl}}/api/settings
+Authorization: Bearer {{tokenSuper}}
+
+### 4.3 SuperAdmin intenta crear campo DECIMAL -> ESPERADO: 400 Bad Request (100% Enteros)
+POST {{baseUrl}}/api/record-type-fields
+Authorization: Bearer {{tokenSuper}}
+Content-Type: application/json
+
+{
+  "recordTypeId": 1,
+  "name": "ofrenda_decimal",
+  "label": "Ofrenda",
+  "dataType": "DECIMAL"
+}
+
+### 4.4 Facilitador (AuthorityLevel >= 80) consulta reportes disponibles -> ESPERADO: 200 OK
+GET {{baseUrl}}/api/reports
+Authorization: Bearer {{tokenFacilitador}}
+
+### 4.5 Verificación de auditoría real en Usuarios y Miembros -> ESPERADO: 200 OK (createdBy / createdDate poblados)
+GET {{baseUrl}}/api/users
+Authorization: Bearer {{tokenSuper}}
+
+###
+GET {{baseUrl}}/api/members
+Authorization: Bearer {{tokenSuper}}

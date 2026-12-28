@@ -1,78 +1,43 @@
-﻿using IglesiaBackend.Features.SystemRoles.Dtos;
-using Microsoft.AspNetCore.Authorization;
+﻿using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 
 namespace IglesiaBackend.Features.SystemRoles;
 
+/// <summary>
+/// Controlador de solo lectura para consultar los roles técnicos oficiales del sistema (SuperAdmin, Admin y Lider).
+/// Impide creación, edición o borrado desde la UI para proteger las reglas de autorización del backend.
+/// </summary>
 [ApiController]
 [Route("api/system-roles")]
-[Authorize]
+[Authorize(Roles = "SuperAdmin,Admin")]
 public class SystemRoleController : ControllerBase
 {
     private readonly SystemRoleService _service;
 
+    /// <summary>
+    /// Inicializa el controlador inyectando el servicio concreto de roles del sistema.
+    /// </summary>
     public SystemRoleController(SystemRoleService service)
     {
         _service = service;
     }
 
+    /// <summary>
+    /// Lista únicamente los roles oficiales activos del sistema disponibles para consulta o asignación.
+    /// </summary>
     [HttpGet]
     public async Task<IActionResult> GetAll()
     {
         return Ok(await _service.GetAllAsync());
     }
 
-    [HttpGet("{id}")]
+    /// <summary>
+    /// Obtiene el detalle de un rol técnico activo por su identificador.
+    /// </summary>
+    [HttpGet("{id:int}")]
     public async Task<IActionResult> GetById(int id)
     {
         var result = await _service.GetByIdAsync(id);
         return result == null ? NotFound() : Ok(result);
-    }
-
-    [HttpPost]
-    public async Task<IActionResult> Create(
-        [FromBody] CreateUpdateSystemRoleDto dto)
-    {
-        try
-        {
-            var created = await _service.CreateAsync(dto);
-            return CreatedAtAction(nameof(GetById), new { id = created.Id }, created);
-        }
-        catch (InvalidOperationException ex)
-        {
-            return BadRequest(new { message = ex.Message });
-        }
-    }
-
-    [HttpPut("{id}")]
-    public async Task<IActionResult> Update(
-        int id,
-        [FromBody] CreateUpdateSystemRoleDto dto)
-    {
-        var updated = await _service.UpdateAsync(id, dto);
-        return updated ? NoContent() : NotFound();
-    }
-
-    [HttpDelete("{id}")]
-    public async Task<IActionResult> Delete(int id)
-    {
-        try
-        {
-            var deleted = await _service.DeleteAsync(id);
-            return deleted ? NoContent() : NotFound();
-        }
-        catch (InvalidOperationException ex)
-        {
-            // 🔥 CAPTURAMOS LA EXCEPCIÓN DEL SUPERADMIN
-            return BadRequest(new { message = ex.Message });
-        }
-    }
-
-    [HttpPost("{id}/restore")]
-    public async Task<IActionResult> Restore(int id)
-    {
-        var success = await _service.RestoreAsync(id);
-        if (!success) return NotFound();
-        return NoContent();
     }
 }
