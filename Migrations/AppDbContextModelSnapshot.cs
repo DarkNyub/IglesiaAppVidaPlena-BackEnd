@@ -18,7 +18,7 @@ namespace IglesiaBackend.Migrations
         {
 #pragma warning disable 612, 618
             modelBuilder
-                .HasAnnotation("ProductVersion", "10.0.12")
+                .HasAnnotation("ProductVersion", "10.0.16")
                 .HasAnnotation("Relational:MaxIdentifierLength", 63);
 
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
@@ -327,7 +327,89 @@ namespace IglesiaBackend.Migrations
                     b.HasKey("Id")
                         .HasName("pk_members");
 
+                    b.HasIndex("Document")
+                        .IsUnique()
+                        .HasDatabaseName("ix_members_document_unique")
+                        .HasFilter("document IS NOT NULL AND is_deleted = false");
+
+                    b.HasIndex("FirstName", "LastName")
+                        .HasDatabaseName("ix_members_full_name");
+
                     b.ToTable("members", (string)null);
+                });
+
+            modelBuilder.Entity("IglesiaBackend.Features.ModuleHelps.ModuleHelp", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasColumnName("id");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
+
+                    b.Property<DateTime>("CreateAt")
+                        .HasColumnType("timestamp without time zone")
+                        .HasColumnName("create_at");
+
+                    b.Property<DateTime?>("DeletedAt")
+                        .HasColumnType("timestamp without time zone")
+                        .HasColumnName("deleted_at");
+
+                    b.Property<JsonDocument>("FaqJson")
+                        .HasColumnType("jsonb")
+                        .HasColumnName("faq_json");
+
+                    b.Property<int?>("IdUserCreateAt")
+                        .HasColumnType("integer")
+                        .HasColumnName("id_user_create_at");
+
+                    b.Property<int?>("IdUserDeletedAt")
+                        .HasColumnType("integer")
+                        .HasColumnName("id_user_deleted_at");
+
+                    b.Property<int?>("IdUserUpdateAt")
+                        .HasColumnType("integer")
+                        .HasColumnName("id_user_update_at");
+
+                    b.Property<bool>("IsDeleted")
+                        .HasColumnType("boolean")
+                        .HasColumnName("is_deleted");
+
+                    b.Property<string>("ModuleKey")
+                        .IsRequired()
+                        .HasMaxLength(80)
+                        .HasColumnType("character varying(80)")
+                        .HasColumnName("module_key");
+
+                    b.Property<JsonDocument>("StepsJson")
+                        .IsRequired()
+                        .HasColumnType("jsonb")
+                        .HasColumnName("steps_json");
+
+                    b.Property<string>("Title")
+                        .IsRequired()
+                        .HasMaxLength(150)
+                        .HasColumnType("character varying(150)")
+                        .HasColumnName("title");
+
+                    b.Property<DateTime?>("UpdateAt")
+                        .HasColumnType("timestamp without time zone")
+                        .HasColumnName("update_at");
+
+                    b.Property<string>("VideoUrl")
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)")
+                        .HasColumnName("video_url");
+
+                    b.HasKey("Id")
+                        .HasName("pk_module_helps");
+
+                    b.HasIndex("ModuleKey")
+                        .IsUnique()
+                        .HasDatabaseName("ix_module_helps_module_key_unique")
+                        .HasFilter("is_deleted = false");
+
+                    b.ToTable("module_helps", (string)null);
                 });
 
             modelBuilder.Entity("IglesiaBackend.Features.OrganizationMembers.OrganizationMember", b =>
@@ -511,6 +593,10 @@ namespace IglesiaBackend.Migrations
                     b.Property<int?>("IdUserUpdateAt")
                         .HasColumnType("integer")
                         .HasColumnName("id_user_update_at");
+
+                    b.Property<bool>("IsChurchRoot")
+                        .HasColumnType("boolean")
+                        .HasColumnName("is_church_root");
 
                     b.Property<bool>("IsDeleted")
                         .HasColumnType("boolean")
@@ -741,9 +827,24 @@ namespace IglesiaBackend.Migrations
                         .HasColumnType("boolean")
                         .HasColumnName("is_deleted");
 
+                    b.Property<bool>("IsNoMeeting")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("boolean")
+                        .HasDefaultValue(false)
+                        .HasColumnName("is_no_meeting");
+
                     b.Property<int>("LeaderId")
                         .HasColumnType("integer")
                         .HasColumnName("leader_id");
+
+                    b.Property<string>("NoMeetingReason")
+                        .HasMaxLength(250)
+                        .HasColumnType("character varying(250)")
+                        .HasColumnName("no_meeting_reason");
+
+                    b.Property<int?>("OrganizationStructureId")
+                        .HasColumnType("integer")
+                        .HasColumnName("organization_structure_id");
 
                     b.Property<int>("RecordTypeId")
                         .HasColumnType("integer")
@@ -760,14 +861,17 @@ namespace IglesiaBackend.Migrations
                     b.HasKey("Id")
                         .HasName("pk_registry_events");
 
-                    b.HasIndex("EventId")
-                        .HasDatabaseName("ix_registry_events_event_id");
-
                     b.HasIndex("LeaderId")
                         .HasDatabaseName("ix_registry_events_leader_id");
 
+                    b.HasIndex("OrganizationStructureId")
+                        .HasDatabaseName("ix_registry_events_organization_structure_id");
+
                     b.HasIndex("RecordTypeId")
                         .HasDatabaseName("ix_registry_events_record_type_id");
+
+                    b.HasIndex("EventId", "RecordTypeId", "LeaderId", "RegistryDate")
+                        .HasDatabaseName("ix_registry_events_submission_lookup");
 
                     b.ToTable("registry_events", (string)null);
                 });
@@ -1009,6 +1113,12 @@ namespace IglesiaBackend.Migrations
                         .HasColumnType("integer")
                         .HasColumnName("member_id");
 
+                    b.Property<bool>("MustChangePassword")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("boolean")
+                        .HasDefaultValue(false)
+                        .HasColumnName("must_change_password");
+
                     b.Property<string>("PasswordHash")
                         .IsRequired()
                         .HasColumnType("text")
@@ -1030,6 +1140,11 @@ namespace IglesiaBackend.Migrations
                     b.HasIndex("MemberId")
                         .IsUnique()
                         .HasDatabaseName("ix_users_member_id");
+
+                    b.HasIndex("Username")
+                        .IsUnique()
+                        .HasDatabaseName("ix_users_username_unique")
+                        .HasFilter("is_deleted = false");
 
                     b.ToTable("users", (string)null);
                 });
@@ -1077,7 +1192,7 @@ namespace IglesiaBackend.Migrations
                     b.HasOne("IglesiaBackend.Features.Members.Member", "Member")
                         .WithMany("OrganizationMemberships")
                         .HasForeignKey("MemberId")
-                        .OnDelete(DeleteBehavior.Cascade)
+                        .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired()
                         .HasConstraintName("fk_organization_members_members_member_id");
 
@@ -1160,6 +1275,12 @@ namespace IglesiaBackend.Migrations
                         .IsRequired()
                         .HasConstraintName("fk_registry_events_members_leader_id");
 
+                    b.HasOne("IglesiaBackend.Features.OrganizationStructures.OrganizationStructure", "OrganizationStructure")
+                        .WithMany()
+                        .HasForeignKey("OrganizationStructureId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .HasConstraintName("fk_registry_events_organization_structures_organization_struct");
+
                     b.HasOne("IglesiaBackend.Features.RecordTypes.RecordType", "RecordType")
                         .WithMany()
                         .HasForeignKey("RecordTypeId")
@@ -1170,6 +1291,8 @@ namespace IglesiaBackend.Migrations
                     b.Navigation("Event");
 
                     b.Navigation("Leader");
+
+                    b.Navigation("OrganizationStructure");
 
                     b.Navigation("RecordType");
                 });
