@@ -1,1 +1,2 @@
 appsettings.Development.json
+Migrations/fase1_estabilizacion_idempotente.sql
