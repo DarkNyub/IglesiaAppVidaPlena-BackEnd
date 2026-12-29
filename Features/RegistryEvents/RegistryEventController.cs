@@ -5,8 +5,8 @@ using Microsoft.AspNetCore.Mvc;
 namespace IglesiaBackend.Features.RegistryEvents;
 
 /// <summary>
-/// Controlador de la bitácora de reportes enviados por los líderes.
-/// Retira la anulación/borrado operativo de reportes y aplica aislamiento descendente y ventana de gracia en servidor.
+/// Controlador de la bitácora de reportes enviados y del tablero semanal de faltantes por reportar.
+/// Mantiene retirada la anulación operativa de reportes y aplica aislamiento descendente y ventana de gracia en servidor.
 /// </summary>
 [ApiController]
 [Route("api/registry-events")]
@@ -39,6 +39,26 @@ public class RegistryEventController : ControllerBase
     public async Task<IActionResult> GetByEvent(int eventId)
     {
         return Ok(await _service.GetByEventAsync(eventId));
+    }
+
+    /// <summary>
+    /// Retorna el resumen semanal y la lista de líderes/estructuras faltantes por reportar en la rama del usuario.
+    /// </summary>
+    [HttpGet("missing")]
+    public async Task<IActionResult> GetMissingReports(
+        [FromQuery] DateTime? referenceDate = null,
+        [FromQuery] int? eventId = null,
+        [FromQuery] int? structureId = null)
+    {
+        try
+        {
+            var summary = await _service.GetMissingReportsAsync(referenceDate, eventId, structureId);
+            return Ok(summary);
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = ex.Message });
+        }
     }
 
     /// <summary>

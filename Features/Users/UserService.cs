@@ -1,13 +1,15 @@
 ﻿using IglesiaBackend.Features.Auth;
+using IglesiaBackend.Features.OrganizationStructures;
 using IglesiaBackend.Features.Users.Dtos;
 using IglesiaBackend.Features.UserSystemRoles;
+using IglesiaBackend.Shared.Dtos;
 using IglesiaBackend.Shared.Extensions;
 using Microsoft.AspNetCore.Identity;
 
 namespace IglesiaBackend.Features.Users;
 
 /// <summary>
-/// Servicio de negocio para autenticación, cambio de contraseña y administración segura de usuarios.
+/// Servicio de negocio para autenticación, cambio de contraseña y administración segura y paginada de usuarios.
 /// Hace cumplir en servidor las reglas de SuperAdmin único, protección frente a Admin, vínculo activo con Member y auditoría legible.
 /// </summary>
 public class UserService
@@ -15,19 +17,22 @@ public class UserService
     private readonly UserRepository _repository;
     private readonly IHttpContextAccessor _httpContextAccessor;
     private readonly JwtService _jwtService;
+    private readonly OrganizationStructureRepository? _orgRepository;
     private readonly PasswordHasher<User> _passwordHasher = new();
 
     /// <summary>
-    /// Inicializa el servicio con el repositorio de usuarios, contexto HTTP y generador JWT.
+    /// Inicializa el servicio con repositorio de usuarios, contexto HTTP, generador JWT y repositorio de estructuras.
     /// </summary>
     public UserService(
         UserRepository repository,
         IHttpContextAccessor httpContextAccessor,
-        JwtService jwtService)
+        JwtService jwtService,
+        OrganizationStructureRepository? orgRepository = null)
     {
         _repository = repository;
         _httpContextAccessor = httpContextAccessor;
         _jwtService = jwtService;
+        _orgRepository = orgRepository;
     }
 
     /// <summary>
@@ -42,6 +47,62 @@ public class UserService
     }
 
     /// <summary>
+    /// Retorna usuarios paginados con filtros de búsqueda, rol, estado y sede (expandiendo sub-árbol descendente).
+    /// Lee DEFAULT_PAGE_SIZE desde SystemSettings cuando el cliente no envía tamaño de página explícito.
+    /// </summary>
+    public async Task<PagedResult<UserDto>> GetPagedAsync(
+        string? search = null,
+        int? systemRoleId = null,
+        string? status = null,
+        int? structureId = null,
+        string sortBy = "username",
+        bool ascending = true,
+        int page = 1,
+        int? pageSize = null)
+    {
+        var normalizedPage = page < 1 ? 1 : page;
+        var defaultPageSize = await _repository.GetIntSettingAsync("DEFAULT_PAGE_SIZE", 25);
+        var resolvedPageSize = Math.Clamp(pageSize ?? defaultPageSize, 5, 100);
+
+        List<int>? filterStructureIds = null;
+        if (structureId.HasValue && structureId.Value > 0)
+        {
+            if (_orgRepository != null)
+            {
+                var tree = await _orgRepository.GetTreeByIdAsync(structureId.Value);
+                filterStructureIds = tree != null
+                    ? FlattenTreeIds(tree)
+                    : new List<int> { structureId.Value };
+            }
+            else
+            {
+                filterStructureIds = new List<int> { structureId.Value };
+            }
+        }
+
+        var (entities, totalCount) = await _repository.GetPagedAsync(
+            search,
+            systemRoleId,
+            status,
+            filterStructureIds,
+            sortBy,
+            ascending,
+            normalizedPage,
+            resolvedPageSize);
+
+        var auditIds = entities.SelectMany(u => new[] { u.IdUserCreateAt, u.IdUserUpdateAt });
+        var auditUsers = await _repository.GetAuditUsernamesAsync(auditIds);
+
+        return new PagedResult<UserDto>
+        {
+            Items = entities.Select(u => UserMapper.ToDto(u, auditUsers)).ToList(),
+            TotalCount = totalCount,
+            Page = normalizedPage,
+            PageSize = resolvedPageSize
+        };
+    }
+
+    /// <summary>
     /// Obtiene el detalle de un usuario específico por identificador con su auditoría legible.
     /// </summary>
     public async Task<UserDto?> GetByIdAsync(int id)
@@ -49,7 +110,7 @@ public class UserService
         var user = await _repository.GetByIdAsync(id);
         if (user == null) return null;
 
-        var auditUsers = await ResolveAuditUsersForEntityAsync(user);
+        var auditUsers = await _repository.GetAuditUsernamesAsync(new[] { user.IdUserCreateAt, user.IdUserUpdateAt });
         return UserMapper.ToDto(user, auditUsers);
     }
 
@@ -90,7 +151,7 @@ public class UserService
         }
 
         var created = await _repository.AddAsync(entity);
-        var auditUsers = await ResolveAuditUsersForEntityAsync(created);
+        var auditUsers = await _repository.GetAuditUsernamesAsync(new[] { created.IdUserCreateAt, created.IdUserUpdateAt });
         return UserMapper.ToDto(created, auditUsers);
     }
 
@@ -332,24 +393,23 @@ public class UserService
     }
 
     /// <summary>
-    /// Resuelve los nombres de los usuarios que crearon y modificaron una entidad individual.
+    /// Aplana un sub-árbol organizacional en memoria a la lista de IDs descendientes para filtrar por sede o red.
     /// </summary>
-    private async Task<Dictionary<int, string>> ResolveAuditUsersForEntityAsync(User entity)
+    private static List<int> FlattenTreeIds(OrganizationStructure root)
     {
-        var auditUsers = new Dictionary<int, string>();
-        var ids = new[] { entity.IdUserCreateAt, entity.IdUserUpdateAt }
-            .Where(id => id.HasValue)
-            .Select(id => id!.Value)
-            .Distinct();
+        var ids = new List<int>();
+        var stack = new Stack<OrganizationStructure>();
+        stack.Push(root);
 
-        foreach (var auditId in ids)
+        while (stack.Count > 0)
         {
-            var auditUser = auditId == entity.Id ? entity : await _repository.GetByIdAsync(auditId);
-            if (auditUser != null)
-                auditUsers[auditId] = FormatAuditDisplayName(auditUser);
+            var node = stack.Pop();
+            ids.Add(node.Id);
+            foreach (var child in node.Children)
+                stack.Push(child);
         }
 
-        return auditUsers;
+        return ids;
     }
 
     /// <summary>

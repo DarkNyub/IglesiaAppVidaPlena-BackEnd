@@ -1,0 +1,102 @@
+### ============================================================================
+### SMOKE TEST MULTI-ROL — SPRINT 3 (PAGINACION, BUSCADOR, CARGA MASIVA Y FALTANTES)
+### Ajusta credenciales e IDs reales antes de ejecutar.
+### ============================================================================
+@baseUrl = http://localhost:5009
+@adminUser = TU_ADMIN
+@adminPass = TU_CLAVE_ADMIN
+@facilitadorUser = TU_FACILITADOR
+@facilitadorPass = TU_CLAVE_FACILITADOR
+
+### ----------------------------------------------------------------------------
+### 1. LOGIN DE PERFILES
+### ----------------------------------------------------------------------------
+
+# @name loginAdmin
+POST {{baseUrl}}/api/auth/login
+Content-Type: application/json
+
+{
+  "username": "{{adminUser}}",
+  "password": "{{adminPass}}"
+}
+
+@tokenAdmin = {{loginAdmin.response.body.token}}
+
+###
+# @name loginFacilitador
+POST {{baseUrl}}/api/auth/login
+Content-Type: application/json
+
+{
+  "username": "{{facilitadorUser}}",
+  "password": "{{facilitadorPass}}"
+}
+
+@tokenFacilitador = {{loginFacilitador.response.body.token}}
+
+### ----------------------------------------------------------------------------
+### 2. PAGINACION Y FILTROS EN SERVIDOR (USERS Y MEMBERS)
+### ----------------------------------------------------------------------------
+
+### 2.1 Usuarios paginados (página 1, estado activo) -> ESPERADO: 200 OK (PagedResult)
+GET {{baseUrl}}/api/users/paged?page=1&pageSize=10&status=active&sortBy=username&ascending=true
+Authorization: Bearer {{tokenAdmin}}
+
+### 2.2 Miembros paginados con RLS para Facilitador -> ESPERADO: 200 OK (solo su rama)
+GET {{baseUrl}}/api/members/paged?page=1&pageSize=10&sortBy=name&ascending=true
+Authorization: Bearer {{tokenFacilitador}}
+
+### 2.3 Buscador de 3 letras con menos de 3 caracteres -> ESPERADO: 400 Bad Request
+GET {{baseUrl}}/api/members/search-available?q=an
+Authorization: Bearer {{tokenAdmin}}
+
+### 2.4 Buscador de 3 letras válido -> ESPERADO: 200 OK (máx. 25 sin cuenta)
+GET {{baseUrl}}/api/members/search-available?q=ana
+Authorization: Bearer {{tokenAdmin}}
+
+### 2.5 Autocompletado de categorías ExtraData -> ESPERADO: 200 OK (sin "System Log")
+GET {{baseUrl}}/api/members/extra-data-categories
+Authorization: Bearer {{tokenAdmin}}
+
+### ----------------------------------------------------------------------------
+### 3. CARGA MASIVA UNIFICADA (ATOMICIDAD + REPORTE .TXT)
+### ----------------------------------------------------------------------------
+
+### 3.1 Prueba de carga masiva con 1 miembro + creación temporal y 1 fila inválida -> ESPERADO: 200 OK (con reportText)
+POST {{baseUrl}}/api/members/bulk-upload
+Authorization: Bearer {{tokenAdmin}}
+Content-Type: application/json
+
+{
+  "targetStructureId": 1,
+  "members": [
+    {
+      "rowNumber": 2,
+      "firstName": "Prueba",
+      "lastName": "Masiva",
+      "document": "99990001",
+      "email": "prueba.masiva@vidaplena.org",
+      "createUser": true
+    },
+    {
+      "rowNumber": 3,
+      "firstName": "",
+      "lastName": "SinNombre",
+      "document": "99990002",
+      "createUser": false
+    }
+  ]
+}
+
+### ----------------------------------------------------------------------------
+### 4. LISTA DE FALTANTES POR REPORTAR (SEMANA ACTUAL)
+### ----------------------------------------------------------------------------
+
+### 4.1 Tablero semanal global para Admin -> ESPERADO: 200 OK (totalExpected, totalSubmitted, totalNoMeeting, missingItems)
+GET {{baseUrl}}/api/registry-events/missing
+Authorization: Bearer {{tokenAdmin}}
+
+### 4.2 Tablero semanal filtrado por rama para Facilitador -> ESPERADO: 200 OK (solo su red)
+GET {{baseUrl}}/api/registry-events/missing
+Authorization: Bearer {{tokenFacilitador}}

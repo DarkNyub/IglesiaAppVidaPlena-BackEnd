@@ -1,11 +1,12 @@
 ﻿using IglesiaBackend.Data;
+using IglesiaBackend.Features.RegistryEvents.Dtos;
 using Microsoft.EntityFrameworkCore;
 
 namespace IglesiaBackend.Features.RegistryEvents;
 
 /// <summary>
-/// Repositorio concreto para la bitácora de reportes enviados (RegistryEvents).
-/// Aplica visibilidad descendente (RLS), valida envíos diarios por formulario y consulta reglas de ventana desde BD.
+/// Repositorio concreto para la bitácora de reportes enviados (RegistryEvents) y el cálculo de faltantes por reportar.
+/// Aplica visibilidad descendente (RLS), valida envíos diarios por formulario y consulta reglas de ventana y calendario desde BD.
 /// </summary>
 public class RegistryEventRepository
 {
@@ -183,6 +184,201 @@ public class RegistryEventRepository
     }
 
     /// <summary>
+    /// Lee desde SystemSettings el día de inicio de semana (1 = Lunes, 7 = Domingo) para cortes semanales de cumplimiento.
+    /// </summary>
+    public async Task<DayOfWeek> GetFirstDayOfWeekAsync()
+    {
+        var rawValue = await _context.SystemSettings
+            .AsNoTracking()
+            .Where(s => s.Key == "FIRST_DAY_OF_WEEK")
+            .Select(s => s.Value)
+            .FirstOrDefaultAsync();
+
+        return rawValue == "7" ? DayOfWeek.Sunday : DayOfWeek.Monday;
+    }
+
+    /// <summary>
+    /// Calcula el cumplimiento semanal y la lista de líderes/estructuras faltantes por reportar dentro del alcance dado.
+    /// Considera cumplidos tanto los reportes normales como las justificaciones de "No hubo reunión" y soporta co-líderes.
+    /// </summary>
+    public async Task<MissingReportsSummaryDto> GetMissingReportsSummaryAsync(
+        DateTime weekStartUtc,
+        DateTime weekEndExclusiveUtc,
+        int? eventId,
+        List<int>? scopeStructureIds)
+    {
+        var weekEndInclusive = weekStartUtc.AddDays(6);
+        var summary = new MissingReportsSummaryDto
+        {
+            WeekStart = weekStartUtc,
+            WeekEnd = weekEndInclusive,
+            WeekLabel = $"Semana del {weekStartUtc:dd/MM/yyyy} al {weekEndInclusive:dd/MM/yyyy}"
+        };
+
+        if (scopeStructureIds != null && scopeStructureIds.Count == 0)
+            return summary;
+
+        var rawEvents = await _context.Events
+            .AsNoTracking()
+            .AsSplitQuery()
+            .Include(e => e.EventRecordTypes)
+                .ThenInclude(ert => ert.RecordType)
+            .Where(e => !e.IsDeleted
+                && (!eventId.HasValue || eventId.Value <= 0 || e.Id == eventId.Value))
+            .ToListAsync();
+
+        var candidateEvents = rawEvents
+            .Where(e => IsEventActiveForWeek(e, weekStartUtc, weekEndExclusiveUtc)
+                && e.EventRecordTypes.Any(ert => !ert.IsDeleted && ert.RecordType != null && !ert.RecordType.IsDeleted))
+            .ToList();
+
+        if (candidateEvents.Count == 0)
+            return summary;
+
+        var allActiveStructures = await _context.OrganizationStructures
+            .AsNoTracking()
+            .Where(s => !s.IsDeleted)
+            .Select(s => new { s.Id, s.ParentId })
+            .ToListAsync();
+
+        var childrenByParent = allActiveStructures
+            .Where(s => s.ParentId.HasValue)
+            .GroupBy(s => s.ParentId!.Value)
+            .ToDictionary(g => g.Key, g => g.Select(x => x.Id).ToList());
+
+        var membershipsQuery = _context.OrganizationMembers
+            .AsNoTracking()
+            .Where(om => !om.IsDeleted
+                && om.IsActive
+                && om.Member != null
+                && !om.Member.IsDeleted
+                && om.OrganizationStructure != null
+                && !om.OrganizationStructure.IsDeleted
+                && om.ChurchFunctionRole != null
+                && !om.ChurchFunctionRole.IsDeleted);
+
+        if (scopeStructureIds != null)
+            membershipsQuery = membershipsQuery.Where(om => scopeStructureIds.Contains(om.OrganizationStructureId));
+
+        var memberships = await membershipsQuery
+            .Select(om => new
+            {
+                om.MemberId,
+                FirstName = om.Member!.FirstName,
+                LastName = om.Member.LastName,
+                Phone = om.Member.Phone,
+                om.OrganizationStructureId,
+                StructureName = om.OrganizationStructure!.Name,
+                OrganizationTypeId = om.OrganizationStructure.OrganizationTypeId,
+                om.ChurchFunctionRoleId,
+                RoleName = om.ChurchFunctionRole!.Name,
+                AuthorityLevel = om.ChurchFunctionRole.AuthorityLevel
+            })
+            .ToListAsync();
+
+        if (memberships.Count == 0)
+            return summary;
+
+        var candidateEventIds = candidateEvents.Select(e => e.Id).ToList();
+        var weekReports = await _context.RegistryEvents
+            .AsNoTracking()
+            .Where(r => !r.IsDeleted
+                && candidateEventIds.Contains(r.EventId)
+                && r.RegistryDate >= weekStartUtc
+                && r.RegistryDate < weekEndExclusiveUtc)
+            .Select(r => new
+            {
+                r.EventId,
+                r.RecordTypeId,
+                r.LeaderId,
+                r.OrganizationStructureId,
+                r.IsNoMeeting
+            })
+            .ToListAsync();
+
+        var evaluatedKeys = new HashSet<(int EventId, int RecordTypeId, int StructureId, int MemberId)>();
+        var subtreeCache = new Dictionary<int, HashSet<int>>();
+
+        foreach (var ev in candidateEvents)
+        {
+            HashSet<int>? eventSubtree = null;
+            if (ev.OrganizationStructureId.HasValue)
+            {
+                var rootId = ev.OrganizationStructureId.Value;
+                if (!subtreeCache.TryGetValue(rootId, out eventSubtree))
+                {
+                    eventSubtree = CollectSubtreeIds(rootId, childrenByParent);
+                    subtreeCache[rootId] = eventSubtree;
+                }
+            }
+
+            var activeRecordTypes = ev.EventRecordTypes
+                .Where(ert => !ert.IsDeleted && ert.RecordType != null && !ert.RecordType.IsDeleted)
+                .Select(ert => ert.RecordType!)
+                .GroupBy(rt => rt.Id)
+                .Select(g => g.First())
+                .ToList();
+
+            foreach (var rt in activeRecordTypes)
+            {
+                var expectedMemberships = memberships.Where(m =>
+                    (eventSubtree == null || eventSubtree.Contains(m.OrganizationStructureId)) &&
+                    (rt.TargetOrganizationTypeId == null || m.OrganizationTypeId == rt.TargetOrganizationTypeId.Value) &&
+                    (rt.TargetFunctionRoleId.HasValue
+                        ? m.ChurchFunctionRoleId == rt.TargetFunctionRoleId.Value
+                        : m.AuthorityLevel > 0));
+
+                foreach (var m in expectedMemberships)
+                {
+                    if (!evaluatedKeys.Add((ev.Id, rt.Id, m.OrganizationStructureId, m.MemberId)))
+                        continue;
+
+                    summary.TotalExpected++;
+
+                    var matchedReport = weekReports.FirstOrDefault(r =>
+                        r.EventId == ev.Id
+                        && r.RecordTypeId == rt.Id
+                        && (r.LeaderId == m.MemberId
+                            || (r.OrganizationStructureId.HasValue && r.OrganizationStructureId.Value == m.OrganizationStructureId)));
+
+                    if (matchedReport != null)
+                    {
+                        if (matchedReport.IsNoMeeting)
+                            summary.TotalNoMeeting++;
+                        else
+                            summary.TotalSubmitted++;
+                    }
+                    else
+                    {
+                        summary.TotalMissing++;
+                        summary.MissingItems.Add(new MissingReportItemDto
+                        {
+                            EventId = ev.Id,
+                            EventName = ev.Name,
+                            RecordTypeId = rt.Id,
+                            RecordTypeName = rt.Name,
+                            MemberId = m.MemberId,
+                            LeaderName = $"{m.FirstName} {m.LastName}".Trim(),
+                            LeaderPhone = m.Phone,
+                            OrganizationStructureId = m.OrganizationStructureId,
+                            StructureName = m.StructureName,
+                            RoleName = m.RoleName
+                        });
+                    }
+                }
+            }
+        }
+
+        summary.MissingItems = summary.MissingItems
+            .OrderBy(i => i.StructureName)
+            .ThenBy(i => i.EventName)
+            .ThenBy(i => i.LeaderName)
+            .ToList();
+
+        return summary;
+    }
+
+    /// <summary>
     /// Inserta un nuevo registro de bitácora y recarga sus navegaciones para retornar el DTO completo.
     /// </summary>
     public async Task<RegistryEvent> AddAsync(RegistryEvent entity)
@@ -200,6 +396,58 @@ public class RegistryEventRepository
     {
         _context.RegistryEvents.Update(entity);
         await _context.SaveChangesAsync();
+    }
+
+    /// <summary>
+    /// Determina si un evento puntual o recurrente tiene vigencia durante la semana evaluada.
+    /// </summary>
+    private static bool IsEventActiveForWeek(
+        Events.Event ev,
+        DateTime weekStartUtc,
+        DateTime weekEndExclusiveUtc)
+    {
+        var eventDate = ev.Date.Date;
+        var isRecurring = !string.Equals(ev.RecurrenceType, "NONE", StringComparison.OrdinalIgnoreCase);
+
+        if (!isRecurring)
+            return eventDate >= weekStartUtc.Date && eventDate < weekEndExclusiveUtc.Date;
+
+        if (eventDate >= weekEndExclusiveUtc.Date)
+            return false;
+
+        if (string.Equals(ev.EndType, "UNTIL_DATE", StringComparison.OrdinalIgnoreCase)
+            && ev.EndDate.HasValue
+            && ev.EndDate.Value.Date < weekStartUtc.Date)
+            return false;
+
+        return true;
+    }
+
+    /// <summary>
+    /// Recorre en anchura el diccionario de hijos para obtener todos los IDs del sub-árbol de una estructura.
+    /// </summary>
+    private static HashSet<int> CollectSubtreeIds(
+        int rootId,
+        Dictionary<int, List<int>> childrenByParent)
+    {
+        var result = new HashSet<int> { rootId };
+        var queue = new Queue<int>();
+        queue.Enqueue(rootId);
+
+        while (queue.Count > 0)
+        {
+            var current = queue.Dequeue();
+            if (!childrenByParent.TryGetValue(current, out var children))
+                continue;
+
+            foreach (var childId in children)
+            {
+                if (result.Add(childId))
+                    queue.Enqueue(childId);
+            }
+        }
+
+        return result;
     }
 
     /// <summary>

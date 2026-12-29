@@ -37,6 +37,20 @@ public record MemberDto
 }
 
 /// <summary>
+/// DTO liviano para el buscador en servidor de miembros disponibles al crear una cuenta de usuario.
+/// </summary>
+public class MemberSearchItemDto
+{
+    public int Id { get; set; }
+    public string FirstName { get; set; } = string.Empty;
+    public string LastName { get; set; } = string.Empty;
+    public string FullName => $"{FirstName} {LastName}".Trim();
+    public string? Document { get; set; }
+    public string? Email { get; set; }
+    public string? PhotoUrl { get; set; }
+}
+
+/// <summary>
 /// Información resumida de la cuenta de acceso vinculada a un miembro.
 /// </summary>
 public class MemberLinkedUserDto
@@ -90,6 +104,33 @@ public class MemberCreateUpdateDto
 }
 
 /// <summary>
+/// Fila individual de Carga Masiva Unificada que permite crear/actualizar miembro y generar opcionalmente su cuenta User.
+/// </summary>
+public class MemberBulkItemDto : MemberCreateUpdateDto
+{
+    /// <summary>
+    /// Número de fila original en el archivo Excel para reportar trazabilidad exacta en el .txt de resultados.
+    /// </summary>
+    public int RowNumber { get; set; }
+
+    /// <summary>
+    /// Indica si debe crearse una cuenta de acceso con MustChangePassword = true para este miembro.
+    /// </summary>
+    public bool CreateUser { get; set; } = false;
+
+    /// <summary>
+    /// Nombre de usuario deseado; si se omite con CreateUser = true, el servidor genera uno único automáticamente.
+    /// </summary>
+    [MaxLength(100)]
+    public string? Username { get; set; }
+
+    /// <summary>
+    /// ID del rol técnico de sistema (opcional; por defecto se resuelve al rol oficial Lider).
+    /// </summary>
+    public int? SystemRoleId { get; set; }
+}
+
+/// <summary>
 /// Par estructura-cargo asignado a un miembro.
 /// </summary>
 public class MemberRoleAssignmentDto
@@ -99,12 +140,44 @@ public class MemberRoleAssignmentDto
 }
 
 /// <summary>
-/// Contenedor de carga masiva de miembros con sede destino opcional para evitar miembros sueltos.
+/// Contenedor de Carga Masiva Unificada con sede destino obligatoria para evitar miembros sueltos.
 /// </summary>
 public class MemberBulkDto
 {
     public int? TargetStructureId { get; set; }
-    public List<MemberCreateUpdateDto> Members { get; set; } = new();
+    public List<MemberBulkItemDto> Members { get; set; } = new();
+}
+
+/// <summary>
+/// Detalle del resultado de una fila procesada en Carga Masiva Unificada para visualización y descarga en .txt.
+/// </summary>
+public class MemberBulkRowResultDto
+{
+    public int RowNumber { get; set; }
+    public string FullName { get; set; } = string.Empty;
+    public string? Document { get; set; }
+    public string Status { get; set; } = string.Empty; // CREATED, UPDATED, UNCHANGED, SKIPPED, ERROR
+    public List<string> ChangedFields { get; set; } = new();
+    public string? GeneratedUsername { get; set; }
+    public string? TemporaryPassword { get; set; }
+    public string Detail { get; set; } = string.Empty;
+}
+
+/// <summary>
+/// Resumen global de Carga Masiva Unificada incluyendo conteos, detalle por fila y texto formateado para archivo .txt.
+/// </summary>
+public class MemberBulkUploadResultDto
+{
+    public int Count { get; set; }
+    public int CreatedCount { get; set; }
+    public int UpdatedCount { get; set; }
+    public int UnchangedCount { get; set; }
+    public int SkippedCount { get; set; }
+    public int UsersCreatedCount { get; set; }
+    public int ErrorCount { get; set; }
+    public string Message { get; set; } = string.Empty;
+    public List<MemberBulkRowResultDto> Items { get; set; } = new();
+    public string ReportText { get; set; } = string.Empty;
 }
 
 /// <summary>

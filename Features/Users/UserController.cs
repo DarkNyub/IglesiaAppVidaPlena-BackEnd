@@ -5,7 +5,7 @@ using Microsoft.AspNetCore.Mvc;
 namespace IglesiaBackend.Features.Users;
 
 /// <summary>
-/// Controlador administrativo para la gestión de cuentas de acceso del sistema.
+/// Controlador administrativo para la gestión paginada y segura de cuentas de acceso del sistema.
 /// Aplica control de acceso por roles en servidor y reserva borrado y restauración al SuperAdmin.
 /// </summary>
 [ApiController]
@@ -24,12 +24,39 @@ public class UserController : ControllerBase
     }
 
     /// <summary>
-    /// Lista todas las cuentas de usuario registradas con su miembro vinculado y roles técnicos.
+    /// Lista todas las cuentas de usuario registradas (mantenido por compatibilidad con pantallas previas).
     /// </summary>
     [HttpGet]
     public async Task<IActionResult> GetAll()
     {
         return Ok(await _service.GetAllAsync());
+    }
+
+    /// <summary>
+    /// Lista cuentas de usuario paginadas en servidor con filtros por búsqueda, rol, estado y sede/estructura.
+    /// </summary>
+    [HttpGet("paged")]
+    public async Task<IActionResult> GetPaged(
+        [FromQuery] string? search = null,
+        [FromQuery] int? systemRoleId = null,
+        [FromQuery] string? status = null,
+        [FromQuery] int? structureId = null,
+        [FromQuery] string sortBy = "username",
+        [FromQuery] bool ascending = true,
+        [FromQuery] int page = 1,
+        [FromQuery] int? pageSize = null)
+    {
+        var result = await _service.GetPagedAsync(
+            search,
+            systemRoleId,
+            status,
+            structureId,
+            sortBy,
+            ascending,
+            page,
+            pageSize);
+
+        return Ok(result);
     }
 
     /// <summary>

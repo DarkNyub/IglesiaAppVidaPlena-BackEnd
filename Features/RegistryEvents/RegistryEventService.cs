@@ -5,7 +5,7 @@ using IglesiaBackend.Shared.Extensions;
 namespace IglesiaBackend.Features.RegistryEvents;
 
 /// <summary>
-/// Servicio de negocio para la bitácora de reportes enviados y justificaciones de "No hubo reunión".
+/// Servicio de negocio para la bitácora de reportes enviados, justificaciones de "No hubo reunión" y faltantes semanales.
 /// Aplica aislamiento descendente (BOLA), bloqueo diario por formulario y ventana de gracia configurable para edición.
 /// </summary>
 public class RegistryEventService
@@ -53,6 +53,55 @@ public class RegistryEventService
         return entities
             .Select(e => RegistryEventMapper.ToDto(e, CanUserEdit(e, currentMemberId, isSuperAdmin, windowHours)))
             .ToList();
+    }
+
+    /// <summary>
+    /// Calcula la Lista de Faltantes por Reportar para la semana de referenceDate respetando FIRST_DAY_OF_WEEK y RLS.
+    /// Bloquea consultas sobre estructuras ajenas a la rama descendente del líder autenticado (anti-BOLA).
+    /// </summary>
+    public async Task<MissingReportsSummaryDto> GetMissingReportsAsync(
+        DateTime? referenceDate = null,
+        int? eventId = null,
+        int? structureId = null)
+    {
+        var (allowedIds, _, _) = await GetScopeAsync();
+
+        List<int>? effectiveScopeIds = allowedIds;
+
+        if (structureId.HasValue && structureId.Value > 0)
+        {
+            var requestedTree = await _orgRepository.GetTreeByIdAsync(structureId.Value);
+            var requestedSubtreeIds = requestedTree != null
+                ? FlattenTreeIds(requestedTree)
+                : new List<int> { structureId.Value };
+
+            if (allowedIds != null)
+            {
+                var allowedSet = allowedIds.ToHashSet();
+                var intersection = requestedSubtreeIds.Where(id => allowedSet.Contains(id)).ToList();
+
+                if (intersection.Count == 0)
+                    throw new UnauthorizedAccessException("No tiene permisos para consultar faltantes de una estructura fuera de su rama.");
+
+                effectiveScopeIds = intersection;
+            }
+            else
+            {
+                effectiveScopeIds = requestedSubtreeIds;
+            }
+        }
+
+        var firstDayOfWeek = await _repository.GetFirstDayOfWeekAsync();
+        var refDateUtc = (referenceDate?.Date ?? DateTime.UtcNow.Date);
+        var diff = (7 + (refDateUtc.DayOfWeek - firstDayOfWeek)) % 7;
+        var weekStartUtc = DateTime.SpecifyKind(refDateUtc.AddDays(-diff), DateTimeKind.Utc);
+        var weekEndExclusiveUtc = DateTime.SpecifyKind(weekStartUtc.AddDays(7), DateTimeKind.Utc);
+
+        return await _repository.GetMissingReportsSummaryAsync(
+            weekStartUtc,
+            weekEndExclusiveUtc,
+            eventId,
+            effectiveScopeIds);
     }
 
     /// <summary>
@@ -163,6 +212,26 @@ public class RegistryEventService
         RegistryEventMapper.UpdateEntity(entity, dto, dto.OrganizationStructureId);
         await _repository.UpdateAsync(entity);
         return true;
+    }
+
+    /// <summary>
+    /// Aplana un sub-árbol organizacional en memoria a su lista de identificadores descendientes.
+    /// </summary>
+    private static List<int> FlattenTreeIds(OrganizationStructure root)
+    {
+        var ids = new List<int>();
+        var stack = new Stack<OrganizationStructure>();
+        stack.Push(root);
+
+        while (stack.Count > 0)
+        {
+            var node = stack.Pop();
+            ids.Add(node.Id);
+            foreach (var child in node.Children)
+                stack.Push(child);
+        }
+
+        return ids;
     }
 
     /// <summary>

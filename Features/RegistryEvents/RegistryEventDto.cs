@@ -78,3 +78,35 @@ public class RegistryEventCreateUpdateDto
     /// </summary>
     public JsonDocument? DataJson { get; set; }
 }
+
+/// <summary>
+/// Representa un líder/estructura pendiente por enviar un formulario de un evento durante la semana evaluada.
+/// </summary>
+public class MissingReportItemDto
+{
+    public int EventId { get; set; }
+    public string EventName { get; set; } = string.Empty;
+    public int RecordTypeId { get; set; }
+    public string RecordTypeName { get; set; } = string.Empty;
+    public int MemberId { get; set; }
+    public string LeaderName { get; set; } = string.Empty;
+    public string? LeaderPhone { get; set; }
+    public int OrganizationStructureId { get; set; }
+    public string StructureName { get; set; } = string.Empty;
+    public string RoleName { get; set; } = string.Empty;
+}
+
+/// <summary>
+/// Resumen semanal de cumplimiento y lista de faltantes por reportar para Facilitadores, Pastores y Administradores.
+/// </summary>
+public class MissingReportsSummaryDto
+{
+    public DateTime WeekStart { get; set; }
+    public DateTime WeekEnd { get; set; }
+    public string WeekLabel { get; set; } = string.Empty;
+    public int TotalExpected { get; set; }
+    public int TotalSubmitted { get; set; }
+    public int TotalNoMeeting { get; set; }
+    public int TotalMissing { get; set; }
+    public List<MissingReportItemDto> MissingItems { get; set; } = new();
+}

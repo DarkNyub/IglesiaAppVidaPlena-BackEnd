@@ -4,7 +4,7 @@ using Microsoft.AspNetCore.Mvc;
 namespace IglesiaBackend.Features.Members;
 
 /// <summary>
-/// Controlador del directorio de miembros con aislamiento descendente, carga masiva y endpoint propio de preferencias UI.
+/// Controlador del directorio de miembros con paginación en servidor, búsqueda, autocompletado y Carga Masiva Unificada.
 /// Aplica permisos estrictos en servidor: Lider consulta su rama y agrega; Admin edita; SuperAdmin da de baja/reactiva.
 /// </summary>
 [ApiController]
@@ -30,6 +30,63 @@ public class MemberController : ControllerBase
     {
         var members = await _service.GetAllAsync();
         return Ok(members);
+    }
+
+    /// <summary>
+    /// Lista miembros paginados en servidor aplicando búsqueda textual y filtros por estado, sede y cuenta vinculada.
+    /// </summary>
+    [HttpGet("paged")]
+    public async Task<IActionResult> GetPaged(
+        [FromQuery] string? search = null,
+        [FromQuery] string? status = null,
+        [FromQuery] int? structureId = null,
+        [FromQuery] bool? hasUserAccount = null,
+        [FromQuery] string sortBy = "name",
+        [FromQuery] bool ascending = true,
+        [FromQuery] int page = 1,
+        [FromQuery] int? pageSize = null)
+    {
+        var result = await _service.GetPagedAsync(
+            search,
+            status,
+            structureId,
+            hasUserAccount,
+            sortBy,
+            ascending,
+            page,
+            pageSize);
+
+        return Ok(result);
+    }
+
+    /// <summary>
+    /// Busca miembros activos sin cuenta de acceso exigiendo al menos SEARCH_MIN_CHARS caracteres (Nuevo Usuario).
+    /// </summary>
+    [HttpGet("search-available")]
+    [Authorize(Roles = "SuperAdmin,Admin")]
+    public async Task<IActionResult> SearchAvailableForUser(
+        [FromQuery] string q,
+        [FromQuery] int? includeMemberId = null)
+    {
+        try
+        {
+            var matches = await _service.SearchAvailableForUserAsync(q, includeMemberId);
+            return Ok(matches);
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
+    }
+
+    /// <summary>
+    /// Retorna las categorías distintas registradas en ExtraData para el autocompletado autoalimentado en Flutter.
+    /// </summary>
+    [HttpGet("extra-data-categories")]
+    public async Task<IActionResult> GetExtraDataCategories()
+    {
+        var categories = await _service.GetExtraDataCategoriesAsync();
+        return Ok(categories);
     }
 
     /// <summary>
@@ -135,7 +192,7 @@ public class MemberController : ControllerBase
     }
 
     /// <summary>
-    /// Ejecuta carga masiva de miembros (expone ruta limpia y alias temporal por compatibilidad con la app actual).
+    /// Ejecuta Carga Masiva Unificada retornando conteos, contraseñas temporales y texto listo para archivo .txt.
     /// </summary>
     [HttpPost("bulk-upload")]
     [HttpPost("{id:int}/bulk-upload")]
@@ -146,8 +203,8 @@ public class MemberController : ControllerBase
 
         try
         {
-            var count = await _service.BulkUpsertAsync(bulkDto);
-            return Ok(new { count, message = "Proceso masivo finalizado" });
+            var result = await _service.BulkUpsertAsync(bulkDto);
+            return Ok(result);
         }
         catch (UnauthorizedAccessException ex)
         {

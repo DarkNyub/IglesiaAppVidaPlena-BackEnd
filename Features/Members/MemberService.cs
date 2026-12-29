@@ -1,21 +1,30 @@
 ﻿using IglesiaBackend.Features.OrganizationStructures;
+using IglesiaBackend.Features.Users;
+using IglesiaBackend.Shared.Dtos;
 using IglesiaBackend.Shared.Extensions;
 using IglesiaBackend.Shared.Services;
+using Microsoft.AspNetCore.Identity;
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace IglesiaBackend.Features.Members;
 
 /// <summary>
-/// Servicio de negocio para la gestión del directorio de miembros, preferencias visuales personales y bajas seguras.
-/// Aplica Row-Level Security descendente, cédula única opcional, fotos privadas en Cloudflare R2 y sincronización atómica con Users.
+/// Servicio de negocio para directorio paginado de miembros, preferencias visuales, bajas seguras y Carga Masiva Unificada.
+/// Aplica Row-Level Security descendente, cédula única opcional, fotos privadas R2 y transacciones atómicas por fila.
 /// </summary>
 public class MemberService
 {
+    private const string TempPasswordAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789";
+
     private readonly MemberRepository _repository;
     private readonly OrganizationStructureRepository _orgRepository;
     private readonly IHttpContextAccessor _httpContextAccessor;
     private readonly CloudflareR2StorageService _storage;
+    private readonly PasswordHasher<User> _passwordHasher = new();
 
     /// <summary>
     /// Inicializa el servicio inyectando repositorios concretos, contexto HTTP y almacenamiento privado Cloudflare R2.
@@ -46,6 +55,109 @@ public class MemberService
 
         return entities.Select(m => MemberMapper.ToDto(m, auditUsers)).ToList();
     }
+
+    /// <summary>
+    /// Consulta miembros paginados en servidor aplicando RLS descendente y filtros por texto, estado, sede y cuenta.
+    /// </summary>
+    public async Task<PagedResult<MemberDto>> GetPagedAsync(
+        string? search = null,
+        string? status = null,
+        int? structureId = null,
+        bool? hasUserAccount = null,
+        string sortBy = "name",
+        bool ascending = true,
+        int page = 1,
+        int? pageSize = null)
+    {
+        var normalizedPage = page < 1 ? 1 : page;
+        var defaultPageSize = await _repository.GetIntSettingAsync("DEFAULT_PAGE_SIZE", 25);
+        var resolvedPageSize = Math.Clamp(pageSize ?? defaultPageSize, 5, 100);
+
+        var (allowedIds, currentMemberId) = await GetScopeForCurrentUserAsync();
+
+        List<int>? filterStructureIds = null;
+        if (structureId.HasValue && structureId.Value > 0)
+        {
+            var tree = await _orgRepository.GetTreeByIdAsync(structureId.Value);
+            var requestedSubtree = tree != null
+                ? FlattenTreeIds(tree)
+                : new List<int> { structureId.Value };
+
+            if (allowedIds != null)
+            {
+                var allowedSet = allowedIds.ToHashSet();
+                filterStructureIds = requestedSubtree.Where(id => allowedSet.Contains(id)).ToList();
+                if (filterStructureIds.Count == 0)
+                {
+                    return new PagedResult<MemberDto>
+                    {
+                        Items = new List<MemberDto>(),
+                        TotalCount = 0,
+                        Page = normalizedPage,
+                        PageSize = resolvedPageSize
+                    };
+                }
+            }
+            else
+            {
+                filterStructureIds = requestedSubtree;
+            }
+        }
+
+        var (entities, totalCount) = await _repository.GetPagedAsync(
+            allowedIds,
+            currentMemberId,
+            search,
+            status,
+            filterStructureIds,
+            hasUserAccount,
+            sortBy,
+            ascending,
+            normalizedPage,
+            resolvedPageSize);
+
+        var auditIds = entities.SelectMany(m => new[] { m.IdUserCreateAt, m.IdUserUpdateAt });
+        var auditUsers = await _repository.GetAuditUsernamesAsync(auditIds);
+
+        return new PagedResult<MemberDto>
+        {
+            Items = entities.Select(m => MemberMapper.ToDto(m, auditUsers)).ToList(),
+            TotalCount = totalCount,
+            Page = normalizedPage,
+            PageSize = resolvedPageSize
+        };
+    }
+
+    /// <summary>
+    /// Busca miembros activos sin cuenta de acceso exigiendo al menos SEARCH_MIN_CHARS caracteres configurados en BD.
+    /// </summary>
+    public async Task<List<MemberSearchItemDto>> SearchAvailableForUserAsync(
+        string query,
+        int? includeCurrentMemberId = null)
+    {
+        var minChars = await _repository.GetIntSettingAsync("SEARCH_MIN_CHARS", 3);
+        var trimmed = query?.Trim() ?? string.Empty;
+
+        if (trimmed.Length < minChars)
+            throw new ArgumentException($"Ingresa al menos {minChars} caracteres para buscar miembros.");
+
+        var matches = await _repository.SearchAvailableForUserAsync(trimmed, includeCurrentMemberId);
+        return matches.Select(m => new MemberSearchItemDto
+        {
+            Id = m.Id,
+            FirstName = m.FirstName,
+            LastName = m.LastName,
+            Document = m.Document,
+            Email = m.Email,
+            PhotoUrl = m.PhotoUrl
+        }).ToList();
+    }
+
+    /// <summary>
+    /// Retorna las categorías distintas existentes en ExtraData para alimentar el autocompletado en Flutter.
+    /// </summary>
+    public Task<List<string>> GetExtraDataCategoriesAsync() =>
+        _repository.GetDistinctExtraDataCategoriesAsync();
 
     /// <summary>
     /// Obtiene el detalle de un miembro verificando que pertenezca a la rama descendente del usuario autenticado (anti-BOLA).
@@ -216,13 +328,14 @@ public class MemberService
     }
 
     /// <summary>
-    /// Procesa la carga masiva respetando alcance del rol: Admin/SuperAdmin hacen upsert; Lider solo crea miembros nuevos.
-    /// Asigna automáticamente la sede destino (o sede raíz del líder) cuando una fila no trae estructura específica.
+    /// Ejecuta Carga Masiva Unificada con transacción atómica por fila, actualización diferencial y alta opcional de User.
+    /// Retorna conteos detallados, contraseñas temporales (MustChangePassword = true) y el texto listo para descargar en .txt.
     /// </summary>
-    public async Task<int> BulkUpsertAsync(MemberBulkDto bulkDto)
+    public async Task<MemberBulkUploadResultDto> BulkUpsertAsync(MemberBulkDto bulkDto)
     {
         var isAdminOrSuper = _httpContextAccessor.HttpContext?.IsAdminOrSuperAdmin() == true;
         var (allowedIds, currentMemberId) = await GetScopeForCurrentUserAsync();
+        var (validStructures, validChurchRoles, activeSystemRoles) = await _repository.GetActiveCatalogLookupsAsync();
 
         int? fallbackStructureId = bulkDto.TargetStructureId;
         if (!fallbackStructureId.HasValue && currentMemberId.HasValue)
@@ -230,59 +343,374 @@ public class MemberService
             fallbackStructureId = await _repository.ResolveDefaultChurchStructureIdAsync(currentMemberId.Value);
         }
 
+        if (fallbackStructureId.HasValue && !validStructures.Contains(fallbackStructureId.Value))
+            throw new InvalidOperationException("La sede o estructura destino seleccionada no existe o está inactiva.");
+
         if (!isAdminOrSuper && fallbackStructureId.HasValue && allowedIds != null && !allowedIds.Contains(fallbackStructureId.Value))
             throw new UnauthorizedAccessException("La sede o estructura destino seleccionada está fuera de su rama organizacional.");
 
         var defaultRoleId = await _repository.ResolveDefaultBaseRoleIdAsync();
-        int processedCount = 0;
+        var defaultLiderSystemRoleId = activeSystemRoles
+            .FirstOrDefault(r => r.Value.Equals("Lider", StringComparison.OrdinalIgnoreCase)).Key;
 
-        foreach (var dto in bulkDto.Members)
+        var result = new MemberBulkUploadResultDto();
+
+        for (int index = 0; index < bulkDto.Members.Count; index++)
         {
-            if (string.IsNullOrWhiteSpace(dto.FirstName)) continue;
+            var dto = bulkDto.Members[index];
+            var rowNum = dto.RowNumber > 0 ? dto.RowNumber : index + 2;
+            var fullName = $"{dto.FirstName?.Trim()} {dto.LastName?.Trim()}".Trim();
+            var normalizedDocument = string.IsNullOrWhiteSpace(dto.Document) ? null : dto.Document.Trim();
 
-            var rolesToAssign = (dto.Roles ?? new List<MemberRoleAssignmentDto>()).ToList();
-            if (!isAdminOrSuper && allowedIds != null && rolesToAssign.Any(r => !allowedIds.Contains(r.StructureId)))
-                throw new UnauthorizedAccessException("El archivo contiene asignaciones de estructura fuera de su rama organizacional.");
-
-            if (rolesToAssign.Count == 0 && fallbackStructureId.HasValue && defaultRoleId.HasValue)
+            var rowResult = new MemberBulkRowResultDto
             {
-                rolesToAssign.Add(new MemberRoleAssignmentDto
+                RowNumber = rowNum,
+                FullName = string.IsNullOrWhiteSpace(fullName) ? "(Sin nombre)" : fullName,
+                Document = normalizedDocument
+            };
+
+            try
+            {
+                if (string.IsNullOrWhiteSpace(dto.FirstName) || string.IsNullOrWhiteSpace(dto.LastName))
+                    throw new InvalidOperationException("Nombres y Apellidos son obligatorios.");
+
+                var rolesToAssign = (dto.Roles ?? new List<MemberRoleAssignmentDto>())
+                    .Where(r => r.StructureId > 0 && r.RoleId > 0)
+                    .ToList();
+
+                foreach (var role in rolesToAssign)
                 {
-                    StructureId = fallbackStructureId.Value,
-                    RoleId = defaultRoleId.Value
-                });
-            }
+                    if (!validStructures.Contains(role.StructureId))
+                        throw new InvalidOperationException($"El ID de estructura {role.StructureId} no existe o está inactivo.");
 
-            var normalizedDocument = dto.Document?.Trim();
-            if (string.IsNullOrWhiteSpace(normalizedDocument))
+                    if (!validChurchRoles.Contains(role.RoleId))
+                        throw new InvalidOperationException($"El ID de cargo eclesiástico {role.RoleId} no existe o está inactivo.");
+
+                    if (!isAdminOrSuper && allowedIds != null && !allowedIds.Contains(role.StructureId))
+                        throw new UnauthorizedAccessException($"La estructura {role.StructureId} está fuera de su rama organizacional.");
+                }
+
+                if (rolesToAssign.Count == 0)
+                {
+                    if (!fallbackStructureId.HasValue || !defaultRoleId.HasValue)
+                        throw new InvalidOperationException("Debe seleccionar una Sede destino para evitar miembros sueltos.");
+
+                    rolesToAssign.Add(new MemberRoleAssignmentDto
+                    {
+                        StructureId = fallbackStructureId.Value,
+                        RoleId = defaultRoleId.Value
+                    });
+                }
+
+                var existingEntity = normalizedDocument != null
+                    ? await _repository.GetByDocumentAsync(normalizedDocument)
+                    : null;
+
+                if (existingEntity != null)
+                {
+                    if (!isAdminOrSuper)
+                    {
+                        rowResult.Status = "SKIPPED";
+                        rowResult.Detail = "Cédula ya registrada; el rol Lider solo puede agregar miembros nuevos.";
+                        result.SkippedCount++;
+                        result.Items.Add(rowResult);
+                        continue;
+                    }
+
+                    var changedFields = ApplyDifferentialUpdates(existingEntity, dto);
+                    User? newUser = null;
+                    int? newSystemRoleId = null;
+                    string? tempPassword = null;
+
+                    if (dto.CreateUser && !existingEntity.IsDeleted && (existingEntity.User == null || existingEntity.User.IsDeleted))
+                    {
+                        (newUser, newSystemRoleId, tempPassword) = await BuildBulkUserAsync(
+                            dto,
+                            isAdminOrSuper,
+                            activeSystemRoles,
+                            defaultLiderSystemRoleId);
+                    }
+
+                    var rolesAdded = await _repository.UpdateMemberAtomicAsync(
+                        existingEntity,
+                        rolesToAssign,
+                        newUser,
+                        newSystemRoleId);
+
+                    if (rolesAdded) changedFields.Add("Cargos/Estructura");
+
+                    if (newUser != null)
+                    {
+                        result.UsersCreatedCount++;
+                        rowResult.GeneratedUsername = newUser.Username;
+                        rowResult.TemporaryPassword = tempPassword;
+                        changedFields.Add("Cuenta de Usuario");
+                    }
+
+                    if (changedFields.Count > 0)
+                    {
+                        rowResult.Status = "UPDATED";
+                        rowResult.ChangedFields = changedFields;
+                        rowResult.Detail = $"Actualizado: {string.Join(", ", changedFields)}.";
+                        result.UpdatedCount++;
+                    }
+                    else
+                    {
+                        rowResult.Status = "UNCHANGED";
+                        rowResult.Detail = "Sin cambios respecto a los datos registrados.";
+                        result.UnchangedCount++;
+                    }
+                }
+                else
+                {
+                    var newMember = MemberMapper.ToEntity(dto);
+                    User? newUser = null;
+                    int? newSystemRoleId = null;
+                    string? tempPassword = null;
+
+                    if (dto.CreateUser)
+                    {
+                        (newUser, newSystemRoleId, tempPassword) = await BuildBulkUserAsync(
+                            dto,
+                            isAdminOrSuper,
+                            activeSystemRoles,
+                            defaultLiderSystemRoleId);
+                    }
+
+                    await _repository.CreateMemberAtomicAsync(
+                        newMember,
+                        rolesToAssign,
+                        newUser,
+                        newSystemRoleId);
+
+                    result.CreatedCount++;
+                    rowResult.Status = "CREATED";
+                    rowResult.Detail = newUser != null
+                        ? "Miembro y cuenta temporal creados."
+                        : "Miembro creado exitosamente.";
+
+                    if (newUser != null)
+                    {
+                        result.UsersCreatedCount++;
+                        rowResult.GeneratedUsername = newUser.Username;
+                        rowResult.TemporaryPassword = tempPassword;
+                    }
+                }
+            }
+            catch (Exception ex)
             {
-                var newEntity = MemberMapper.ToEntity(dto);
-                await _repository.CreateAsync(newEntity, rolesToAssign);
-                processedCount++;
-                continue;
+                rowResult.Status = "ERROR";
+                rowResult.Detail = ex.Message;
+                result.ErrorCount++;
             }
 
-            var existingEntity = await _repository.GetByDocumentAsync(normalizedDocument);
-            if (existingEntity != null)
-            {
-                if (!isAdminOrSuper) continue;
-
-                bool wasDeleted = existingEntity.IsDeleted;
-                MemberMapper.UpdateEntity(existingEntity, dto);
-                existingEntity.IsDeleted = wasDeleted;
-
-                await _repository.UpdateAsync(existingEntity, rolesToAssign);
-            }
-            else
-            {
-                var newEntity = MemberMapper.ToEntity(dto);
-                await _repository.CreateAsync(newEntity, rolesToAssign);
-            }
-
-            processedCount++;
+            result.Items.Add(rowResult);
         }
 
-        return processedCount;
+        result.Count = result.CreatedCount + result.UpdatedCount;
+        result.Message = $"Proceso finalizado: {result.CreatedCount} creados, {result.UpdatedCount} actualizados, {result.UsersCreatedCount} usuarios nuevos, {result.ErrorCount} errores.";
+        result.ReportText = BuildBulkReportText(result);
+
+        return result;
+    }
+
+    /// <summary>
+    /// Construye la cuenta User temporal validando permisos de rol (prohibido SuperAdmin; Lider solo asigna Lider).
+    /// </summary>
+    private async Task<(User User, int SystemRoleId, string TempPassword)> BuildBulkUserAsync(
+        MemberBulkItemDto dto,
+        bool actorIsAdminOrSuper,
+        Dictionary<int, string> activeSystemRoles,
+        int defaultLiderSystemRoleId)
+    {
+        var targetRoleId = dto.SystemRoleId.HasValue && dto.SystemRoleId.Value > 0
+            ? dto.SystemRoleId.Value
+            : defaultLiderSystemRoleId;
+
+        if (targetRoleId <= 0 || !activeSystemRoles.TryGetValue(targetRoleId, out var targetRoleName))
+            throw new InvalidOperationException("El rol técnico de sistema indicado para el usuario no existe o está inactivo.");
+
+        if (targetRoleName.Equals("SuperAdmin", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("No está permitido crear cuentas con rol SuperAdmin mediante carga masiva.");
+
+        if (!actorIsAdminOrSuper && !targetRoleName.Equals("Lider", StringComparison.OrdinalIgnoreCase))
+            throw new UnauthorizedAccessException("Un líder solo puede delegar cuentas nuevas con rol técnico Lider.");
+
+        var resolvedUsername = await ResolveUniqueUsernameAsync(dto);
+        var tempPassword = GenerateTemporaryPassword(10);
+
+        var user = new User
+        {
+            Username = resolvedUsername,
+            IsActive = true,
+            MustChangePassword = true,
+            IsDeleted = false
+        };
+        user.PasswordHash = _passwordHasher.HashPassword(user, tempPassword);
+
+        return (user, targetRoleId, tempPassword);
+    }
+
+    /// <summary>
+    /// Resuelve un username explícito (rechazando duplicados) o genera uno único limpio a partir del correo/nombre.
+    /// </summary>
+    private async Task<string> ResolveUniqueUsernameAsync(MemberBulkItemDto dto)
+    {
+        if (!string.IsNullOrWhiteSpace(dto.Username))
+        {
+            var explicitUsername = dto.Username.Trim().ToLowerInvariant();
+            if (await _repository.ExistsActiveUsernameAsync(explicitUsername))
+                throw new InvalidOperationException($"El nombre de usuario '{explicitUsername}' ya está registrado.");
+            return explicitUsername;
+        }
+
+        string baseCandidate;
+        if (!string.IsNullOrWhiteSpace(dto.Email) && dto.Email.Contains('@'))
+        {
+            baseCandidate = dto.Email.Trim().ToLowerInvariant();
+        }
+        else
+        {
+            var first = SanitizeSlug(dto.FirstName.Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "user");
+            var last = SanitizeSlug(dto.LastName.Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "vp");
+            baseCandidate = $"{first}.{last}";
+        }
+
+        var candidate = baseCandidate;
+        int suffix = 1;
+        while (await _repository.ExistsActiveUsernameAsync(candidate))
+        {
+            candidate = $"{baseCandidate}{suffix}";
+            suffix++;
+        }
+
+        return candidate;
+    }
+
+    /// <summary>
+    /// Actualiza sobre el miembro existente únicamente los campos que vienen diligenciados y son diferentes al valor actual.
+    /// </summary>
+    private static List<string> ApplyDifferentialUpdates(Member existing, MemberBulkItemDto dto)
+    {
+        var changed = new List<string>();
+
+        var newFirst = dto.FirstName.Trim();
+        if (!string.IsNullOrWhiteSpace(newFirst) && !string.Equals(existing.FirstName, newFirst, StringComparison.Ordinal))
+        {
+            existing.FirstName = newFirst;
+            changed.Add("Nombres");
+        }
+
+        var newLast = dto.LastName.Trim();
+        if (!string.IsNullOrWhiteSpace(newLast) && !string.Equals(existing.LastName, newLast, StringComparison.Ordinal))
+        {
+            existing.LastName = newLast;
+            changed.Add("Apellidos");
+        }
+
+        var newPhone = dto.Phone?.Trim();
+        if (!string.IsNullOrWhiteSpace(newPhone) && !string.Equals(existing.Phone, newPhone, StringComparison.Ordinal))
+        {
+            existing.Phone = newPhone;
+            changed.Add("Teléfono");
+        }
+
+        var newEmail = dto.Email?.Trim();
+        if (!string.IsNullOrWhiteSpace(newEmail) && !string.Equals(existing.Email, newEmail, StringComparison.OrdinalIgnoreCase))
+        {
+            existing.Email = newEmail;
+            changed.Add("Email");
+        }
+
+        var newAddress = dto.Address?.Trim();
+        if (!string.IsNullOrWhiteSpace(newAddress) && !string.Equals(existing.Address, newAddress, StringComparison.Ordinal))
+        {
+            existing.Address = newAddress;
+            changed.Add("Dirección");
+        }
+
+        if (dto.BirthDate.HasValue && existing.BirthDate?.Date != dto.BirthDate.Value.Date)
+        {
+            existing.BirthDate = dto.BirthDate;
+            changed.Add("Fecha de Nacimiento");
+        }
+
+        return changed;
+    }
+
+    /// <summary>
+    /// Formatea el reporte plano descargable (.txt) con resumen, credenciales temporales generadas y errores por fila.
+    /// </summary>
+    private static string BuildBulkReportText(MemberBulkUploadResultDto summary)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine("=== REPORTE DE CARGA MASIVA UNIFICADA — VIDA PLENA ===");
+        sb.AppendLine($"Fecha UTC: {DateTime.UtcNow:yyyy-MM-dd HH:mm:ss}");
+        sb.AppendLine($"Creados: {summary.CreatedCount} | Actualizados: {summary.UpdatedCount} | Sin cambios: {summary.UnchangedCount} | Omitidos: {summary.SkippedCount} | Errores: {summary.ErrorCount}");
+        sb.AppendLine($"Cuentas de acceso creadas (con cambio obligatorio de clave): {summary.UsersCreatedCount}");
+        sb.AppendLine("------------------------------------------------------");
+
+        foreach (var item in summary.Items)
+        {
+            var docTag = string.IsNullOrWhiteSpace(item.Document) ? "Sin doc" : item.Document;
+            sb.Append($"Fila {item.RowNumber} | [{item.Status}] {item.FullName} ({docTag}) -> {item.Detail}");
+            if (!string.IsNullOrWhiteSpace(item.GeneratedUsername))
+            {
+                sb.Append($" | Usuario: {item.GeneratedUsername} | Clave temporal: {item.TemporaryPassword}");
+            }
+            sb.AppendLine();
+        }
+
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Genera una contraseña temporal criptográficamente aleatoria de la longitud indicada sin caracteres ambiguos.
+    /// </summary>
+    private static string GenerateTemporaryPassword(int length)
+    {
+        var chars = new char[length];
+        for (int i = 0; i < length; i++)
+        {
+            chars[i] = TempPasswordAlphabet[RandomNumberGenerator.GetInt32(TempPasswordAlphabet.Length)];
+        }
+        return new string(chars);
+    }
+
+    /// <summary>
+    /// Remueve tildes y caracteres no alfanuméricos de un fragmento de texto para construir usernames limpios.
+    /// </summary>
+    private static string SanitizeSlug(string input)
+    {
+        var normalized = input.Trim().ToLowerInvariant().Normalize(NormalizationForm.FormD);
+        var sb = new StringBuilder();
+        foreach (var ch in normalized)
+        {
+            var category = CharUnicodeInfo.GetUnicodeCategory(ch);
+            if (category != UnicodeCategory.NonSpacingMark && char.IsLetterOrDigit(ch))
+                sb.Append(ch);
+        }
+        return sb.Length > 0 ? sb.ToString() : "usuario";
+    }
+
+    /// <summary>
+    /// Aplana un sub-árbol organizacional en memoria a la lista de IDs descendientes para filtrar listados.
+    /// </summary>
+    private static List<int> FlattenTreeIds(OrganizationStructure root)
+    {
+        var ids = new List<int>();
+        var stack = new Stack<OrganizationStructure>();
+        stack.Push(root);
+
+        while (stack.Count > 0)
+        {
+            var node = stack.Pop();
+            ids.Add(node.Id);
+            foreach (var child in node.Children)
+                stack.Push(child);
+        }
+
+        return ids;
     }
 
     /// <summary>
